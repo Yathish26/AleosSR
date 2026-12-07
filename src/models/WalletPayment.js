@@ -2,7 +2,8 @@ import mongoose from 'mongoose'
 
 // Money a merchant pays to load points into their wallet: at sign-up, or a later recharge from the dashboard.
 // ₹1 recharged = 1 point; 18% GST is on top. e.g. ₹1,000 + 18% (₹180) = ₹1,180 paid, 1,000 points.
-// mode 'dummy' = simulated for now; swap in Razorpay checkout later and record its payment id here.
+// mode 'dummy' = simulated (PAYMENT_MODE not set); mode 'razorpay' = paid through Razorpay Checkout, and
+// reference is the Razorpay payment id (pay_...).
 const walletPaymentSchema = new mongoose.Schema(
   {
     kind: { type: String, enum: ['signup', 'recharge'], required: true },
@@ -24,6 +25,8 @@ const walletPaymentSchema = new mongoose.Schema(
     walletBalanceAfter: { type: Number, min: 0 },
     mode: { type: String, enum: ['dummy', 'razorpay'], default: 'dummy' },
     reference: { type: String, required: true },
+    // Razorpay order this payment paid (mode 'razorpay' only) — one WalletPayment per order
+    razorpayOrderId: { type: String, unique: true, sparse: true },
   },
   { timestamps: true },
 )

@@ -74,7 +74,7 @@ const merchantSchema = new mongoose.Schema(
       match: [/^[A-Z]{4}0[A-Z0-9]{6}$/, 'Please enter a valid 11-character IFSC code'],
     },
     accountNumber: { type: String, required: true, trim: true, match: [/^\d{9,18}$/, 'Account number must be 9 to 18 digits'] },
-    // Passed the Razorpay ₹1 check at sign-up; bankRegisteredName is the holder name the bank returned
+    // From the old ₹1 bank check at sign-up (since removed) — only set on merchants who joined back then
     bankVerified: { type: Boolean, default: false },
     bankRegisteredName: { type: String, trim: true },
     // Discount the merchant gives members, as reward points: a ₹500 bill at 10% earns 50 points.

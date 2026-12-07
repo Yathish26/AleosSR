@@ -1,19 +1,8 @@
-// Bank account check through RazorpayX Fund Account Validation ("penny drop"): Razorpay sends ₹1 to the
-// account and reports whether it's active, plus the account holder's name as the bank has it.
-// Needs RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET and RAZORPAYX_ACCOUNT_NUMBER (your RazorpayX account the ₹1 is
-// paid from) in .env, and BANK_CHECK_MODE=razorpay to switch it on. Until then every check is a DUMMY that
-// passes straight away (RazorpayX access isn't enabled on the account yet).
+import crypto from 'node:crypto'
+
+// Razorpay API calls. Needs RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env.
 const keyId = process.env.RAZORPAY_KEY_ID?.trim()
 const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim()
-const payoutAccountNumber = process.env.RAZORPAYX_ACCOUNT_NUMBER?.trim()
-
-const keysPresent = Boolean(keyId && keySecret && payoutAccountNumber)
-export const isRazorpayConfigured = keysPresent && process.env.BANK_CHECK_MODE?.trim() === 'razorpay'
-
-if (isRazorpayConfigured) console.log('Bank check: RazorpayX fund account validation enabled')
-else if (process.env.BANK_CHECK_MODE?.trim() === 'razorpay') {
-  console.log('Bank check: BANK_CHECK_MODE=razorpay but RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET / RAZORPAYX_ACCOUNT_NUMBER are missing — using DUMMY checks')
-} else console.log('Bank check: DUMMY mode — every bank account passes (set BANK_CHECK_MODE=razorpay for real checks)')
 
 async function razorpay(path, { method = 'GET', body } = {}) {
   const res = await fetch(`https://api.razorpay.com/v1${path}`, {
@@ -29,47 +18,62 @@ async function razorpay(path, { method = 'GET', body } = {}) {
   return data
 }
 
-// Turns Razorpay's validation object into { id, status: 'pending' | 'verified' | 'failed', registeredName, reason }
-function readValidation(validation) {
-  const results = validation.results || validation.validation_results || {}
-  let status = 'pending'
-  if (validation.status === 'failed') status = 'failed'
-  else if (validation.status === 'completed') status = results.account_status === 'active' ? 'verified' : 'failed'
+// ---------- Payments in: Razorpay Standard Checkout (sign-up payment and wallet recharges) ----------
+// Needs only RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET, plus PAYMENT_MODE=razorpay to switch it on.
+// Until then payments are DUMMY: recorded as paid without charging anything.
+export const isCheckoutConfigured = Boolean(keyId && keySecret) && process.env.PAYMENT_MODE?.trim() === 'razorpay'
+export const razorpayKeyId = keyId
 
-  return {
-    id: validation.id,
-    status,
-    registeredName: results.registered_name || null,
-    reason:
-      status === 'failed'
-        ? validation.status_details?.description || 'The bank account could not be verified. Please check the details.'
-        : null,
+if (isCheckoutConfigured) console.log('Payments: Razorpay Checkout enabled')
+else if (process.env.PAYMENT_MODE?.trim() === 'razorpay') {
+  console.log('Payments: PAYMENT_MODE=razorpay but RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are missing — using DUMMY payments')
+} else console.log('Payments: DUMMY mode — nothing is charged (set PAYMENT_MODE=razorpay for real payments)')
+
+// Creates the order the browser's Checkout pays. amount is in rupees; Razorpay wants paise.
+export async function createOrder({ amount, receipt, notes }) {
+  return razorpay('/orders', {
+    method: 'POST',
+    body: { amount: Math.round(amount * 100), currency: 'INR', receipt, notes },
+  })
+}
+
+// Checkout hands back { razorpay_order_id, razorpay_payment_id, razorpay_signature }; the signature is
+// HMAC-SHA256(order_id + "|" + payment_id) with the key secret. Proves the payment is for our order.
+export function isValidPaymentSignature({ orderId, paymentId, signature }) {
+  if (!orderId || !paymentId || !signature) return false
+  const expected = crypto.createHmac('sha256', keySecret).update(`${orderId}|${paymentId}`).digest('hex')
+  const given = Buffer.from(String(signature))
+  return given.length === expected.length && crypto.timingSafeEqual(given, Buffer.from(expected))
+}
+
+// ---------- Webhook: Razorpay tells the server about payments even if the merchant's page never reports back ----------
+// RAZORPAY_WEBHOOK_SECRET is the secret typed in when creating the webhook in the Razorpay dashboard.
+const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim()
+export const isWebhookConfigured = Boolean(webhookSecret)
+
+if (isCheckoutConfigured && !isWebhookConfigured) {
+  console.log('Payments: RAZORPAY_WEBHOOK_SECRET not set — the Razorpay webhook is off')
+}
+
+// X-Razorpay-Signature is HMAC-SHA256 of the exact request body bytes with the webhook secret
+export function isValidWebhookSignature(rawBody, signature) {
+  if (!webhookSecret || !rawBody || !signature) return false
+  const expected = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex')
+  const given = Buffer.from(String(signature))
+  return given.length === expected.length && crypto.timingSafeEqual(given, Buffer.from(expected))
+}
+
+// Makes sure the money is really taken: checks the payment belongs to the order and is for the full amount,
+// and captures it if the account doesn't auto-capture. Returns the captured payment.
+export async function capturePayment({ paymentId, orderId, amount }) {
+  const paise = Math.round(amount * 100)
+  let payment = await razorpay(`/payments/${paymentId}`)
+  if (payment.order_id !== orderId || payment.amount !== paise || payment.currency !== 'INR') {
+    throw new Error('Payment does not match the order')
   }
-}
-
-// Creates the contact + fund account Razorpay needs, then starts the ₹1 transfer. Usually still 'pending' here.
-export async function startBankValidation({ name, email, mobile, ifsc, accountNumber, referenceId }) {
-  const contact = await razorpay('/contacts', {
-    method: 'POST',
-    body: { name, email, contact: mobile, type: 'vendor', reference_id: referenceId },
-  })
-  const fundAccount = await razorpay('/fund_accounts', {
-    method: 'POST',
-    body: { contact_id: contact.id, account_type: 'bank_account', bank_account: { name, ifsc, account_number: accountNumber } },
-  })
-  const validation = await razorpay('/fund_accounts/validations', {
-    method: 'POST',
-    body: {
-      account_number: payoutAccountNumber,
-      fund_account: { id: fundAccount.id },
-      amount: 100, // paise = ₹1
-      currency: 'INR',
-      notes: { purpose: 'ALEOS merchant bank verification', reference: referenceId },
-    },
-  })
-  return readValidation(validation)
-}
-
-export async function getBankValidation(id) {
-  return readValidation(await razorpay(`/fund_accounts/validations/${id}`))
+  if (payment.status === 'authorized') {
+    payment = await razorpay(`/payments/${paymentId}/capture`, { method: 'POST', body: { amount: paise, currency: 'INR' } })
+  }
+  if (payment.status !== 'captured') throw new Error(`Payment is ${payment.status}, not completed`)
+  return payment
 }

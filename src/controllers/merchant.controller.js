@@ -1,5 +1,4 @@
 import mongoose from 'mongoose'
-import BankVerification from '../models/BankVerification.js'
 import Member from '../models/Member.js'
 import Merchant, {
   FSSAI_CATEGORIES,
@@ -16,11 +15,16 @@ import ApiError from '../utils/ApiError.js'
 import { escapeHtml, escapeRegex } from '../utils/html.js'
 import { sendMail } from '../utils/mailer.js'
 import { signToken } from '../utils/token.js'
-import { getBankValidation, isRazorpayConfigured, startBankValidation } from '../utils/razorpay.js'
+import PaymentOrder from '../models/PaymentOrder.js'
+import {
+  capturePayment,
+  createOrder,
+  isCheckoutConfigured,
+  isValidPaymentSignature,
+  razorpayKeyId,
+} from '../utils/razorpay.js'
 import { consumeOtp, issueOtp } from './auth.controller.js'
 
-const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/
-const ACCOUNT_NUMBER_RE = /^\d{9,18}$/
 
 // Wallet: merchants load points by paying ₹1 per point, plus 18% GST on top (no convenience fee).
 // Sign-up and every recharge must be at least ₹1,000 (= 1,000 points); GST is 18% of the recharge amount
@@ -54,6 +58,130 @@ function priceRecharge(rechargeAmount, { signupOptions = null } = {}) {
 
 const dummyReference = () => `DUMMY-${Date.now().toString(36).toUpperCase()}`
 
+// The price fields a PaymentOrder carries over to its WalletPayment
+const priceOf = ({ rechargeAmount, convenienceFee, gst, amount, points }) => ({
+  rechargeAmount,
+  convenienceFee,
+  gst,
+  amount,
+  points,
+})
+
+// Makes a Razorpay order for this price and remembers it. The page opens Razorpay Checkout with what's returned.
+async function startCheckout({ kind, email, merchant, mobile, price }) {
+  const _id = new mongoose.Types.ObjectId()
+  let order
+  try {
+    order = await createOrder({
+      amount: price.amount,
+      receipt: String(_id),
+      notes: { kind, email, points: String(price.points) },
+    })
+  } catch (err) {
+    console.error(`Razorpay order for ${email} failed: ${err.message}`)
+    throw new ApiError(502, `Could not start the payment: ${err.message}`)
+  }
+  await PaymentOrder.create({ _id, kind, email, merchant, ...price, razorpayOrderId: order.id })
+  return {
+    keyId: razorpayKeyId,
+    orderId: order.id,
+    amount: order.amount, // paise
+    currency: order.currency,
+    name: 'ALEOS',
+    description:
+      kind === 'signup'
+        ? `Sign-up wallet top-up · ${price.points.toLocaleString('en-IN')} points`
+        : `Promotional credits · ${price.points.toLocaleString('en-IN')} points`,
+    prefill: { email, ...(/^\d{10}$/.test(mobile || '') && { contact: mobile }) },
+  }
+}
+
+// Checks what Razorpay Checkout handed back { razorpay_order_id, razorpay_payment_id, razorpay_signature } and
+// makes sure the money is taken. `filter` ties the order to who's asking. Returns { order, claimed }: claimed is
+// true for exactly one call per order — that call credits the points; any other gets the existing WalletPayment.
+async function confirmCheckout(body, filter) {
+  const orderId = String(body.razorpay_order_id || '')
+  const paymentId = String(body.razorpay_payment_id || '')
+  if (!isValidPaymentSignature({ orderId, paymentId, signature: body.razorpay_signature })) {
+    throw new ApiError(400, 'Payment could not be verified. If money was taken, contact support with your payment id.')
+  }
+  const order = await PaymentOrder.findOne({ razorpayOrderId: orderId, ...filter })
+  if (!order) throw new ApiError(404, 'Payment order not found')
+  try {
+    return await settleOrder(order, paymentId)
+  } catch (err) {
+    console.error(`Razorpay payment ${paymentId} for order ${orderId} not completed: ${err.message}`)
+    throw new ApiError(402, `Payment not completed: ${err.message}`)
+  }
+}
+
+// Makes sure Razorpay has the money for this order, then marks it paid. Both the page (after Checkout) and the
+// webhook come through here; only one of them gets claimed = true, so the points can't be credited twice.
+async function settleOrder(order, paymentId) {
+  if (order.status === 'paid') return { order, claimed: false }
+  await capturePayment({ paymentId, orderId: order.razorpayOrderId, amount: order.amount })
+  const claimed = await PaymentOrder.findOneAndUpdate(
+    { _id: order._id, status: 'created' },
+    { status: 'paid', razorpayPaymentId: paymentId },
+    { returnDocument: 'after' },
+  )
+  return claimed ? { order: claimed, claimed: true } : { order, claimed: false }
+}
+
+// Turns an order that was just claimed into its WalletPayment; for a recharge also adds the points to the wallet.
+// If anything fails the credit is undone and the order reopened, so the next try (page or webhook) finishes it.
+async function recordPaidOrder(order) {
+  let updated = null
+  try {
+    if (order.kind === 'recharge') {
+      updated = await Merchant.findByIdAndUpdate(
+        order.merchant,
+        { $inc: { walletBalance: order.points } },
+        { returnDocument: 'after' },
+      )
+      if (!updated) throw new Error(`Merchant ${order.merchant} for order ${order.razorpayOrderId} not found`)
+    }
+    const payment = await WalletPayment.create({
+      kind: order.kind,
+      email: order.email,
+      merchant: order.merchant, // empty for a sign-up until the registration uses it
+      ...priceOf(order),
+      walletBalanceAfter: updated?.walletBalance,
+      mode: 'razorpay',
+      reference: order.razorpayPaymentId,
+      razorpayOrderId: order.razorpayOrderId,
+    })
+    await PaymentOrder.updateOne({ _id: order._id }, { walletPayment: payment._id })
+    return { payment, walletBalance: updated?.walletBalance }
+  } catch (err) {
+    if (updated) await Merchant.updateOne({ _id: order.merchant }, { $inc: { walletBalance: -order.points } })
+    await reopenOrder(order)
+    throw err
+  }
+}
+
+// Called by the Razorpay webhook (payment.authorized / payment.captured / order.paid). Finishes the order if the
+// page didn't — e.g. the merchant paid and closed the tab. Returns what happened, for the log.
+export async function settleOrderFromWebhook(orderId, paymentId) {
+  const order = await PaymentOrder.findOne({ razorpayOrderId: orderId })
+  if (!order) return 'not an ALEOS wallet order — ignored'
+  const { order: settled, claimed } = await settleOrder(order, paymentId)
+  if (!claimed) return 'already credited'
+  await recordPaidOrder(settled)
+  return `credited ${settled.points} points (${settled.kind}, ${settled.email})`
+}
+
+// The WalletPayment an already-confirmed order turned into
+async function paymentForOrder(order) {
+  const payment = await WalletPayment.findOne({ razorpayOrderId: order.razorpayOrderId })
+  if (!payment) throw new ApiError(409, 'This payment is still being processed. Please refresh in a moment.')
+  return payment
+}
+
+// Puts an order back to unpaid when recording it failed, so verifying again can finish the job
+const reopenOrder = (order) =>
+  PaymentOrder.updateOne({ _id: order._id }, { status: 'created', $unset: { razorpayPaymentId: 1 } })
+
 // Withdrawals: 1 point = ₹1 to the merchant's bank, at most this many points per day (Indian time)
 const DAILY_WITHDRAWAL_LIMIT = 5000
 const RUPEES_PER_POINT_WITHDRAWN = 1
@@ -84,78 +212,11 @@ export async function getCategories(req, res) {
   })
 }
 
-function bankVerificationJson(v) {
-  return {
-    id: v._id,
-    status: v.status,
-    registeredName: v.registeredName || null,
-    failureReason: v.failureReason || null,
-  }
-}
-
-// POST /merchants/bank-verification  { email, otp, mobile?, accountHolderName, ifsc, accountNumber }
-// Starts the ₹1 check. Needs the email OTP (checked, not used up) so only someone who owns the email can trigger it.
-export async function startBankVerification(req, res) {
-  const email = String(req.body.email || '').trim().toLowerCase()
-  const accountHolderName = String(req.body.accountHolderName || '').trim()
-  const ifsc = String(req.body.ifsc || '').trim().toUpperCase()
-  const accountNumber = String(req.body.accountNumber || '').trim()
-  const mobile = String(req.body.mobile || '').trim()
-
-  if (!/^\S+@\S+\.\S+$/.test(email)) throw new ApiError(400, 'Please enter a valid email')
-  if (!accountHolderName) throw new ApiError(400, 'Account holder name is required')
-  if (!IFSC_RE.test(ifsc)) throw new ApiError(400, 'Please enter a valid 11-character IFSC code')
-  if (!ACCOUNT_NUMBER_RE.test(accountNumber)) throw new ApiError(400, 'Account number must be 9 to 18 digits')
-  if (await Merchant.exists({ email })) throw new ApiError(409, 'A business is already registered with this email')
-
-  await consumeOtp(email, req.body.otp, 'merchant', { keep: true })
-
-  // Same account already checked (or being checked) for this email — don't pay for it twice
-  const existing = await BankVerification.findOne({ email, ifsc, accountNumber, status: { $in: ['verified', 'pending'] } })
-  if (existing) return res.json({ success: true, verification: bankVerificationJson(existing) })
-
-  if (!isRazorpayConfigured) {
-    // DUMMY for now (no RazorpayX access yet): the check passes straight away. No razorpayValidationId = dummy.
-    const verification = await BankVerification.create({
-      email,
-      accountHolderName,
-      ifsc,
-      accountNumber,
-      status: 'verified',
-      registeredName: accountHolderName,
-    })
-    return res.status(201).json({ success: true, dummy: true, verification: bankVerificationJson(verification) })
-  }
-
-  const verification = await BankVerification.create({ email, accountHolderName, ifsc, accountNumber })
-  try {
-    const result = await startBankValidation({
-      name: accountHolderName,
-      email,
-      mobile: /^\d{10}$/.test(mobile) ? mobile : undefined,
-      ifsc,
-      accountNumber,
-      referenceId: String(verification._id),
-    })
-    verification.razorpayValidationId = result.id
-    verification.status = result.status
-    verification.registeredName = result.registeredName || undefined
-    verification.failureReason = result.reason || undefined
-  } catch (err) {
-    console.error(`Razorpay bank check for ${email} failed: ${err.message}`)
-    verification.status = 'failed'
-    verification.failureReason = err.message
-    await verification.save()
-    throw new ApiError(502, `Could not verify the bank account: ${err.message}`)
-  }
-  await verification.save()
-  res.status(201).json({ success: true, verification: bankVerificationJson(verification) })
-}
-
-// POST /merchants/signup-payment  { email, otp, rechargeAmount? }  — one of the admin's sign-up options (default: the
-// lowest), plus 18% GST
-// DUMMY for now: records the payment as paid without charging anything. Replace with a Razorpay order +
-// signature check before going live.
+// POST /merchants/signup-payment  { email, otp, rechargeAmount?, mobile? }  — one of the admin's sign-up options
+// (default: the lowest), plus 18% GST.
+// Razorpay (PAYMENT_MODE=razorpay): answers { checkout } for the page to open Razorpay Checkout, then the page
+// calls /merchants/signup-payment/verify. DUMMY mode: records the payment as paid straight away -> { payment }.
+// Either way, an earlier paid-but-unused sign-up payment for this email is returned as { payment } instead.
 export async function paySignupFee(req, res) {
   const email = String(req.body.email || '').trim().toLowerCase()
   if (!/^\S+@\S+\.\S+$/.test(email)) throw new ApiError(400, 'Please enter a valid email')
@@ -167,24 +228,57 @@ export async function paySignupFee(req, res) {
   if (existing) return res.json({ success: true, payment: existing })
 
   const signupOptions = signupRechargeOptionsOf(await getSettings())
+  const price = priceRecharge(req.body.rechargeAmount ?? signupOptions[0], { signupOptions })
+
+  if (isCheckoutConfigured) {
+    const checkout = await startCheckout({ kind: 'signup', email, mobile: String(req.body.mobile || '').trim(), price })
+    return res.json({ success: true, checkout })
+  }
+
   const payment = await WalletPayment.create({
     kind: 'signup',
     email,
-    ...priceRecharge(req.body.rechargeAmount ?? signupOptions[0], { signupOptions }),
+    ...price,
     mode: 'dummy',
     reference: dummyReference(),
   })
   res.status(201).json({ success: true, payment })
 }
 
-// POST /merchants/me/wallet/recharge  { rechargeAmount }  — at least ₹1,000; DUMMY payment for now
+// POST /merchants/signup-payment/verify  { email, razorpay_order_id, razorpay_payment_id, razorpay_signature }
+// -> { payment }: the sign-up payment to send with /merchants/register
+export async function verifySignupPayment(req, res) {
+  if (!isCheckoutConfigured) throw new ApiError(400, 'Online payments are not switched on')
+  const email = String(req.body.email || '').trim().toLowerCase()
+  const { order, claimed } = await confirmCheckout(req.body, { kind: 'signup', email })
+  if (!claimed) return res.json({ success: true, payment: await paymentForOrder(order) })
+
+  const { payment } = await recordPaidOrder(order)
+  res.status(201).json({ success: true, payment })
+}
+
+// POST /merchants/me/wallet/recharge  { rechargeAmount }  — at least ₹1,000.
+// Razorpay: answers { checkout }, then the page calls /merchants/me/wallet/recharge/verify.
+// DUMMY mode: credits the points straight away -> { payment, walletBalance }.
 export async function rechargeWallet(req, res) {
   const merchant = await Merchant.findById(req.user.id)
   if (!merchant) throw new ApiError(404, 'Merchant not found')
   if (merchant.status !== 'approved') throw new ApiError(403, 'Your merchant account is not approved')
 
   const price = priceRecharge(req.body.rechargeAmount)
-  const updated = await Merchant.findByIdAndUpdate(merchant._id, { $inc: { walletBalance: price.points } }, { new: true })
+
+  if (isCheckoutConfigured) {
+    const checkout = await startCheckout({
+      kind: 'recharge',
+      email: merchant.email,
+      merchant: merchant._id,
+      mobile: merchant.mobile,
+      price,
+    })
+    return res.json({ success: true, checkout })
+  }
+
+  const updated = await Merchant.findByIdAndUpdate(merchant._id, { $inc: { walletBalance: price.points } }, { returnDocument: 'after' })
   const payment = await WalletPayment.create({
     kind: 'recharge',
     email: merchant.email,
@@ -195,6 +289,25 @@ export async function rechargeWallet(req, res) {
     reference: dummyReference(),
   })
   res.status(201).json({ success: true, payment, walletBalance: updated.walletBalance })
+}
+
+// POST /merchants/me/wallet/recharge/verify  { razorpay_order_id, razorpay_payment_id, razorpay_signature }
+// -> { payment, walletBalance }
+export async function verifyRecharge(req, res) {
+  if (!isCheckoutConfigured) throw new ApiError(400, 'Online payments are not switched on')
+  const merchant = await Merchant.findById(req.user.id)
+  if (!merchant) throw new ApiError(404, 'Merchant not found')
+
+  // No approval check here: if the money was taken, the points are always credited
+  const { order, claimed } = await confirmCheckout(req.body, { kind: 'recharge', merchant: merchant._id })
+  if (!claimed) {
+    const payment = await paymentForOrder(order)
+    const { walletBalance } = await Merchant.findById(merchant._id).select('walletBalance')
+    return res.json({ success: true, payment, walletBalance })
+  }
+
+  const { payment, walletBalance } = await recordPaidOrder(order)
+  res.status(201).json({ success: true, payment, walletBalance })
 }
 
 // POST /merchants/me/wallet/withdraw  { points } — cash points out to the merchant's bank (DUMMY payout for now)
@@ -224,7 +337,7 @@ export async function withdrawPoints(req, res) {
   const updated = await Merchant.findOneAndUpdate(
     { _id: merchant._id, walletBalance: { $gte: points } },
     { $inc: { walletBalance: -points } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!updated) {
     throw new ApiError(400, `Not enough points: you have ${merchant.walletBalance} pts in your wallet`)
@@ -287,28 +400,10 @@ export async function getMyWalletPayments(req, res) {
   res.json({ success: true, count: payments.length, payments })
 }
 
-// GET /merchants/bank-verification/:id?email=  — the page polls this until the check is no longer 'pending'
-export async function getBankVerification(req, res) {
-  const email = String(req.query.email || '').trim().toLowerCase()
-  if (!mongoose.isValidObjectId(req.params.id)) throw new ApiError(404, 'Bank verification not found')
-  const verification = await BankVerification.findOne({ _id: req.params.id, email })
-  if (!verification) throw new ApiError(404, 'Bank verification not found')
-
-  if (verification.status === 'pending' && verification.razorpayValidationId) {
-    const result = await getBankValidation(verification.razorpayValidationId)
-    verification.status = result.status
-    verification.registeredName = result.registeredName || undefined
-    verification.failureReason = result.reason || undefined
-    await verification.save()
-  }
-
-  res.json({ success: true, verification: bankVerificationJson(verification) })
-}
-
 // POST /merchants/register
 //   { businessName, ownerName, category, email, mobile, address, city, googleBusinessLink?,
 //     tradeLicense?, fssaiNumber?, aadhaarNumber?, panNumber?, bankName, accountHolderName, ifsc, accountNumber,
-//     bankVerificationId, otp }
+//     signupPaymentId, otp }
 export async function registerMerchant(req, res) {
   const { businessName, ownerName, category, mobile, address, city, tradeLicense, bankName, accountHolderName } =
     req.body
@@ -325,17 +420,6 @@ export async function registerMerchant(req, res) {
   }
   if (mobile && (await Merchant.exists({ mobile }))) {
     throw new ApiError(409, 'A business is already registered with this mobile number')
-  }
-
-  // The bank account must have passed the ₹1 check, for this email and exactly these details
-  const verification = mongoose.isValidObjectId(req.body.bankVerificationId)
-    ? await BankVerification.findOne({ _id: req.body.bankVerificationId, email })
-    : null
-  if (!verification || verification.status !== 'verified') {
-    throw new ApiError(400, 'Please verify your bank account before submitting')
-  }
-  if (verification.ifsc !== ifsc || verification.accountNumber !== accountNumber) {
-    throw new ApiError(400, 'Bank details changed after verification. Please verify the bank account again.')
   }
 
   const payment = mongoose.isValidObjectId(req.body.signupPaymentId)
@@ -362,8 +446,6 @@ export async function registerMerchant(req, res) {
     accountHolderName,
     ifsc,
     accountNumber,
-    bankVerified: true,
-    bankRegisteredName: verification.registeredName,
     walletBalance: payment.points,
     signupPayment: payment._id,
   })
@@ -475,7 +557,7 @@ export async function issuePoints(req, res) {
   const updated = await Merchant.findOneAndUpdate(
     { _id: merchant._id, walletBalance: { $gte: points } },
     { $inc: { walletBalance: -points } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!updated) {
     throw new ApiError(
@@ -514,7 +596,7 @@ export async function issuePoints(req, res) {
   const credited = await Member.findByIdAndUpdate(
     member._id,
     { $inc: { totalPoints: split.member, totalSpent: amount } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   await creditReferrerAndMaster({ transaction, referrer, master, split, member, merchant })
 
@@ -640,14 +722,14 @@ export async function redeemPoints(req, res) {
   const updatedMember = await Member.findOneAndUpdate(
     { _id: member._id, totalPoints: { $gte: points } },
     { $inc: { totalPoints: -points } },
-    { new: true },
+    { returnDocument: 'after' },
   )
   if (!updatedMember) throw new ApiError(400, 'This member no longer has enough points')
 
   let updatedMerchant
   let redemption
   try {
-    updatedMerchant = await Merchant.findByIdAndUpdate(merchant._id, { $inc: { walletBalance: points } }, { new: true })
+    updatedMerchant = await Merchant.findByIdAndUpdate(merchant._id, { $inc: { walletBalance: points } }, { returnDocument: 'after' })
     redemption = await Redemption.create({
       member: member._id,
       merchant: merchant._id,

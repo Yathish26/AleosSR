@@ -1,6 +1,7 @@
 import mongoose from 'mongoose'
 import Member from '../models/Member.js'
 import Merchant from '../models/Merchant.js'
+import PaymentOrder from '../models/PaymentOrder.js'
 import Redemption from '../models/Redemption.js'
 import SalesPerson from '../models/SalesPerson.js'
 import {
@@ -173,6 +174,62 @@ export async function updateAdminSettings(req, res) {
 }
 
 // GET /admin/sales-persons?search=&page=1&limit=20
+// GET /admin/payment-orders?status=paid|created&search=&page=1&limit=20
+// Every Razorpay order a merchant started (sign-up payment or recharge): who, how much, and whether it was paid.
+// 'created' = Checkout was opened but never paid (cancelled, failed or abandoned). search matches part of the
+// email, business name or Merchant ID, or a Razorpay order / payment id.
+export async function listPaymentOrders(req, res) {
+  const page = Math.max(1, Number(req.query.page) || 1)
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20))
+  const search = String(req.query.search || '').trim().slice(0, 100)
+
+  const filter = ['paid', 'created'].includes(req.query.status) ? { status: req.query.status } : {}
+  if (search) {
+    const contains = { $regex: escapeRegex(search), $options: 'i' }
+    const matchingMerchants = await Merchant.find({ $or: [{ businessName: contains }, { merchantId: contains }] })
+      .select('email')
+      .limit(200)
+    filter.$or = [
+      { email: contains },
+      { razorpayOrderId: contains },
+      { razorpayPaymentId: contains },
+      ...(matchingMerchants.length ? [{ email: { $in: matchingMerchants.map((m) => m.email) } }] : []),
+    ]
+  }
+
+  const [orders, total, totals] = await Promise.all([
+    PaymentOrder.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    PaymentOrder.countDocuments(filter),
+    // Totals over everything (not just this page or search), split into paid and not paid
+    PaymentOrder.aggregate([
+      { $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amount' }, gst: { $sum: '$gst' } } },
+    ]),
+  ])
+
+  // Who paid: the merchant with that email (a sign-up order has no merchant until the registration goes through)
+  const merchants = await Merchant.find({ email: { $in: [...new Set(orders.map((o) => o.email))] } })
+    .select('businessName merchantId email status')
+    .lean()
+  const merchantByEmail = new Map(merchants.map((m) => [m.email, m]))
+
+  const paid = totals.find((t) => t._id === 'paid')
+  const unpaid = totals.find((t) => t._id === 'created')
+  res.json({
+    success: true,
+    page,
+    limit,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+    summary: {
+      paidCount: paid?.count ?? 0,
+      paidAmount: paid?.amount ?? 0,
+      paidGst: paid?.gst ?? 0,
+      unpaidCount: unpaid?.count ?? 0,
+    },
+    orders: orders.map((o) => ({ ...o, merchant: merchantByEmail.get(o.email) || null })),
+  })
+}
+
 export async function listSalesPersons(req, res) {
   const page = Math.max(1, Number(req.query.page) || 1)
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20))

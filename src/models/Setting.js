@@ -28,7 +28,7 @@ export default Setting
 
 // The settings document, created with defaults the first time
 export function getSettings() {
-  return Setting.findOneAndUpdate({ key: 'app' }, { $setOnInsert: { key: 'app' } }, { upsert: true, new: true })
+  return Setting.findOneAndUpdate({ key: 'app' }, { $setOnInsert: { key: 'app' } }, { upsert: true, returnDocument: 'after' })
 }
 
 // The sign-up recharge choices, falling back to the defaults if none are saved

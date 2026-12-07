@@ -7,7 +7,15 @@ import routes from './routes/index.js'
 const app = express()
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN?.split(',') || '*' }))
-app.use(express.json({ limit: '1mb' }))
+// rawBody keeps the exact bytes: the Razorpay webhook's signature is checked against them, not the parsed JSON
+app.use(
+  express.json({
+    limit: '1mb',
+    verify: (req, res, buf) => {
+      req.rawBody = buf
+    },
+  }),
+)
 app.use(express.urlencoded({ extended: true }))
 if (process.env.NODE_ENV !== 'test') app.use(morgan('dev'))
 

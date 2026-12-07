@@ -22,7 +22,8 @@ function normalizeEmail(email) {
 
 // Checks the OTP for this email and deletes it once used. Throws if wrong or expired.
 // Pass { keep: true } to check it without using it up (e.g. before a paid bank check, ahead of the real submit).
-export async function consumeOtp(email, otp, account = 'member', { keep = false } = {}) {
+// keep: check the code but leave it usable. extendMinutes (with keep): also keep it valid that much longer from now.
+export async function consumeOtp(email, otp, account = 'member', { keep = false, extendMinutes = 0 } = {}) {
   if (!otp) throw new ApiError(400, 'OTP is required')
 
   const record = await Otp.findOne({ email, account })
@@ -35,7 +36,15 @@ export async function consumeOtp(email, otp, account = 'member', { keep = false 
     throw new ApiError(400, 'Invalid OTP')
   }
   if (!keep) await record.deleteOne()
+  else if (extendMinutes > 0) {
+    record.expiresAt = new Date(Date.now() + extendMinutes * 60 * 1000)
+    await record.save()
+  }
 }
+
+// How long a merchant-join code stays usable once checked: the rest of the sign-up form (bank check, payment,
+// submit) still sends it, and filling everything in can take longer than the normal expiry
+const MERCHANT_JOIN_SESSION_MINUTES = 60
 
 function otpEmailHtml(code, expiryMinutes, intro) {
   return `
@@ -73,6 +82,18 @@ export async function sendOtp(req, res) {
   }
 
   res.json({ success: true, ...(await issueOtp(email, account)) })
+}
+
+// POST /auth/otp/verify  { email, otp, purpose: 'merchant-join' }
+// The merchant sign-up checks the email first, before the rest of the form. The code is not used up (the later
+// steps send it again) and stays valid for MERCHANT_JOIN_SESSION_MINUTES.
+export async function verifyOtp(req, res) {
+  const email = normalizeEmail(req.body.email)
+  if (req.body.purpose !== 'merchant-join') throw new ApiError(400, 'Unsupported OTP purpose')
+  if (await Merchant.exists({ email })) throw new ApiError(409, 'A business is already registered with this email')
+
+  await consumeOtp(email, req.body.otp, 'merchant', { keep: true, extendMinutes: MERCHANT_JOIN_SESSION_MINUTES })
+  res.json({ success: true, message: 'Email verified' })
 }
 
 // Creates a fresh 6-digit code for this email + account and emails it. Returns { message, otp? } —
