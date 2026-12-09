@@ -60,6 +60,7 @@ import {
   verifySignupPayment,
   withdrawPoints,
 } from '../controllers/merchant.controller.js'
+import { approvePayout, listPayouts, rejectPayout } from '../controllers/payout.controller.js'
 import { createTransaction, deleteTransaction, listTransactions } from '../controllers/transaction.controller.js'
 import { razorpayWebhook } from '../controllers/webhook.controller.js'
 import { protect } from '../middleware/auth.js'
@@ -119,7 +120,7 @@ router.get('/merchants/me/passbook', merchantOnly, getMyPassbook) // ?limit=200 
 router.get('/merchants/me/referrals', merchantOnly, getMyMerchantReferrals) // members who joined with the Merchant ID
 router.post('/merchants/me/redemptions', merchantOnly, redeemPoints) // { email, points, otp? } — 202 { otpRequired } first
 router.get('/merchants/me/wallet/withdrawals', merchantOnly, getMyWithdrawals)
-router.post('/merchants/me/wallet/withdraw', merchantOnly, withdrawPoints) // { points } — 1 pt = ₹1, max 5,000/day, DUMMY payout
+router.post('/merchants/me/wallet/withdraw', /* { points } — creates a pending payout request, points held */merchantOnly, withdrawPoints) // { points } — 1 pt = ₹1, max 5,000/day, DUMMY payout
 
 // ---------- Member (logged-in member) ----------
 router.get('/members/me', memberOnly, getMe)
@@ -141,6 +142,9 @@ router.get('/admin/merchants/:id', adminOnly, getMerchantProfile) // full detail
 router.get('/admin/master-merchant', adminOnly, getMasterMerchantForAdmin) // the company's ALEOS merchant account
 router.post('/admin/master-merchant/session', adminOnly, openMasterMerchantSession) // -> merchant token for it
 router.patch('/admin/merchants/:id/status', adminOnly, updateMerchantStatus) // { status: 'approved' | 'rejected' }
+router.get('/admin/payouts', adminOnly, listPayouts) // ?status=pending|paid|rejected&page=1&limit=20 — merchants' reimbursement claims
+router.post('/admin/payouts/:id/approve', adminOnly, approvePayout) // { reference? } — settle: points leave the wallet, merchant emailed
+router.post('/admin/payouts/:id/reject', adminOnly, rejectPayout) // { reason } — hold released, merchant emailed
 router.get('/admin/payment-orders', adminOnly, listPaymentOrders) // ?status=paid|created&search=&page=1&limit=20 — Razorpay orders + who paid
 router.get('/admin/sales-persons', adminOnly, listSalesPersons) // ?search=&page=1&limit=20
 router.post('/admin/sales-persons', adminOnly, createSalesPerson) // { name, mobile }

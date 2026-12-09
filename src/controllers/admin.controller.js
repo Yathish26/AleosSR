@@ -5,6 +5,7 @@ import PaymentOrder from '../models/PaymentOrder.js'
 import Redemption from '../models/Redemption.js'
 import SalesPerson from '../models/SalesPerson.js'
 import {
+  CLAIM_LIMIT_MAX,
   getSettings,
   SIGNUP_RECHARGE_MAX,
   SIGNUP_RECHARGE_MAX_OPTIONS,
@@ -145,7 +146,7 @@ export async function getAdminSettings(req, res) {
   res.json({ success: true, settings: settingsJson(await getSettings()) })
 }
 
-// PATCH /admin/settings  { withdrawalFeePercent?, signupRechargeOptions?: [1000, 2000, 3000] }
+// PATCH /admin/settings  { withdrawalFeePercent?, claimMinPoints?, claimDailyLimit?, signupRechargeOptions?: [1000, 2000, 3000] }
 export async function updateAdminSettings(req, res) {
   const settings = await getSettings()
   if (req.body.withdrawalFeePercent !== undefined) {
@@ -154,6 +155,21 @@ export async function updateAdminSettings(req, res) {
       throw new ApiError(400, 'Withdrawal fee must be between 0% and 100%')
     }
     settings.withdrawalFeePercent = Math.round(percent * 100) / 100
+  }
+  // Reimbursement claim limits: whole points; the minimum per claim can't be more than the daily limit
+  for (const [key, label] of [
+    ['claimMinPoints', 'Minimum claim'],
+    ['claimDailyLimit', 'Daily claim limit'],
+  ]) {
+    if (req.body[key] === undefined) continue
+    const value = Number(req.body[key])
+    if (!Number.isInteger(value) || value < 1 || value > CLAIM_LIMIT_MAX) {
+      throw new ApiError(400, `${label} must be a whole number of points from 1 to ${CLAIM_LIMIT_MAX.toLocaleString('en-IN')}`)
+    }
+    settings[key] = value
+  }
+  if ((settings.claimMinPoints ?? 0) > (settings.claimDailyLimit ?? Infinity)) {
+    throw new ApiError(400, 'Minimum claim cannot be more than the daily claim limit')
   }
   if (req.body.signupRechargeOptions !== undefined) {
     const raw = req.body.signupRechargeOptions

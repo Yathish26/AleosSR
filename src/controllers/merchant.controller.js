@@ -1,7 +1,9 @@
 import mongoose from 'mongoose'
 import Member from '../models/Member.js'
 import Merchant, {
+  availablePoints,
   FSSAI_CATEGORIES,
+  hasAvailablePoints,
   formatMerchantAddress,
   generateMerchantId,
   getMasterMerchant,
@@ -10,7 +12,12 @@ import Merchant, {
 import DiscountChange from '../models/DiscountChange.js'
 import MerchantSignupDraft from '../models/MerchantSignupDraft.js'
 import Redemption from '../models/Redemption.js'
-import { getSettings, signupRechargeOptionsOf } from '../models/Setting.js'
+import {
+  getSettings,
+  signupRechargeOptionsOf,
+  DEFAULT_CLAIM_MIN_POINTS,
+  DEFAULT_CLAIM_DAILY_LIMIT,
+} from '../models/Setting.js'
 import Transaction from '../models/Transaction.js'
 import WalletPayment from '../models/WalletPayment.js'
 import WalletWithdrawal from '../models/WalletWithdrawal.js'
@@ -43,6 +50,7 @@ import {
   razorpayKeyId,
 } from '../utils/razorpay.js'
 import { consumeOtp, issueOtp } from './auth.controller.js'
+import { emailPayoutRequested } from './payout.controller.js'
 
 
 // Wallet: merchants load points by paying ₹1 per point, plus 18% GST on top (no convenience fee).
@@ -431,9 +439,13 @@ export function invoiceEmailHtml(payment, number, billTo) {
 const reopenOrder = (order) =>
   PaymentOrder.updateOne({ _id: order._id }, { status: 'created', $unset: { razorpayPaymentId: 1 } })
 
-// Withdrawals: 1 point = ₹1 to the merchant's bank, at most this many points per day (Indian time)
-const DAILY_WITHDRAWAL_LIMIT = 5000
+// Withdrawals (reimbursement claims): 1 point = ₹1 to the merchant's bank. The admin sets the smallest claim and
+// how many points a merchant can claim per day (Indian time) in Settings.
 const RUPEES_PER_POINT_WITHDRAWN = 1
+const claimLimitsOf = (settings) => ({
+  minPoints: settings?.claimMinPoints ?? DEFAULT_CLAIM_MIN_POINTS,
+  dailyLimit: settings?.claimDailyLimit ?? DEFAULT_CLAIM_DAILY_LIMIT,
+})
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
 
 // When today started in India (midnight IST), as a real Date
@@ -443,9 +455,16 @@ function startOfTodayIST() {
   return new Date(nowInIST.getTime() - IST_OFFSET_MS)
 }
 
+// Points claimed today (IST) — pending and settled requests count; rejected ones don't
 async function pointsWithdrawnToday(merchantId) {
   const [row] = await WalletWithdrawal.aggregate([
-    { $match: { merchant: new mongoose.Types.ObjectId(String(merchantId)), createdAt: { $gte: startOfTodayIST() } } },
+    {
+      $match: {
+        merchant: new mongoose.Types.ObjectId(String(merchantId)),
+        createdAt: { $gte: startOfTodayIST() },
+        status: { $ne: 'rejected' },
+      },
+    },
     { $group: { _id: null, points: { $sum: '$points' } } },
   ])
   return row?.points || 0
@@ -586,7 +605,9 @@ export async function verifyRecharge(req, res) {
   res.status(201).json({ success: true, payment, walletBalance: recorded.walletBalance, invoice: invoiceStatus(payment) })
 }
 
-// POST /merchants/me/wallet/withdraw  { points } — cash points out to the merchant's bank (DUMMY payout for now)
+// POST /merchants/me/wallet/withdraw  { points } — claim marketing reimbursement: asks to cash points out to the
+// merchant's bank. Creates a pending request and holds the points; nothing leaves the wallet until the admin
+// settles it from Payouts (see payout.controller.js).
 export async function withdrawPoints(req, res) {
   const merchant = await Merchant.findById(req.user.id)
   if (!merchant) throw new ApiError(404, 'Merchant not found')
@@ -596,31 +617,37 @@ export async function withdrawPoints(req, res) {
   }
 
   const points = Number(req.body.points)
-  if (!Number.isInteger(points) || points < 1) throw new ApiError(400, 'Enter a whole number of points to withdraw')
+  if (!Number.isInteger(points) || points < 1) throw new ApiError(400, 'Enter a whole number of points to claim')
 
+  const settings = await getSettings()
+  const { minPoints, dailyLimit } = claimLimitsOf(settings)
+  const n = (v) => v.toLocaleString('en-IN')
+  if (points < minPoints) throw new ApiError(400, `The minimum claim is ${n(minPoints)} points`)
   const usedToday = await pointsWithdrawnToday(merchant._id)
-  const leftToday = Math.max(0, DAILY_WITHDRAWAL_LIMIT - usedToday)
+  const leftToday = Math.max(0, dailyLimit - usedToday)
   if (points > leftToday) {
     throw new ApiError(
       400,
       leftToday === 0
-        ? `You've reached today's limit of ${DAILY_WITHDRAWAL_LIMIT.toLocaleString('en-IN')} points. Try again tomorrow.`
-        : `You can withdraw ${leftToday.toLocaleString('en-IN')} more points today (daily limit ${DAILY_WITHDRAWAL_LIMIT.toLocaleString('en-IN')}).`,
+        ? `You've reached today's claim limit of ${n(dailyLimit)} points. Try again tomorrow.`
+        : leftToday < minPoints
+          ? `You can claim only ${n(leftToday)} more points today (daily limit ${n(dailyLimit)}), less than the ${n(minPoints)}-point minimum. Try again tomorrow.`
+          : `You can claim ${n(leftToday)} more points today (daily limit ${n(dailyLimit)}).`,
     )
   }
 
-  // Take the points only if they're there, in one step, so two quick submits can't overspend the wallet
+  // Hold the points only if they're available, in one step, so two quick submits can't over-claim the wallet
   const updated = await Merchant.findOneAndUpdate(
-    { _id: merchant._id, walletBalance: { $gte: points } },
-    { $inc: { walletBalance: -points } },
+    { _id: merchant._id, ...hasAvailablePoints(points) },
+    { $inc: { walletOnHold: points } },
     { returnDocument: 'after' },
   )
   if (!updated) {
-    throw new ApiError(400, `Not enough points: you have ${merchant.walletBalance} pts in your wallet`)
+    throw new ApiError(400, `Not enough points: you have ${availablePoints(merchant).toLocaleString('en-IN')} pts available`)
   }
 
-  // Admin-set fee %, kept to the paisa: 2% of 1,000 points → ₹20 fee, ₹980 to the bank
-  const { withdrawalFeePercent: feePercent = 0 } = await getSettings()
+  // Admin-set fee %, kept to the paisa: 5% of 1,000 points → ₹50 fee, ₹950 to the bank
+  const { withdrawalFeePercent: feePercent = 0 } = settings
   const gross = points * RUPEES_PER_POINT_WITHDRAWN
   const fee = Math.round(gross * feePercent) / 100
 
@@ -635,37 +662,46 @@ export async function withdrawPoints(req, res) {
       bankName: merchant.bankName,
       ifsc: merchant.ifsc,
       accountLast4: merchant.accountNumber.slice(-4),
-      walletBalanceAfter: updated.walletBalance,
-      mode: 'dummy',
-      reference: dummyReference(),
+      accountHolderName: merchant.accountHolderName,
+      accountNumber: merchant.accountNumber,
+      status: 'pending',
     })
   } catch (err) {
-    await Merchant.updateOne({ _id: merchant._id }, { $inc: { walletBalance: points } }) // give the points back
+    await Merchant.updateOne({ _id: merchant._id }, { $inc: { walletOnHold: -points } }) // release the hold
     throw err
   }
+
+  // Tell the merchant it's in, and ALEOS that there's a payout to review. Failures are only logged.
+  await emailPayoutRequested(updated, withdrawal)
 
   res.status(201).json({
     success: true,
     withdrawal,
     walletBalance: updated.walletBalance,
+    walletOnHold: updated.walletOnHold,
     withdrawnToday: usedToday + points,
-    dailyLimit: DAILY_WITHDRAWAL_LIMIT,
+    minClaim: minPoints,
+    dailyLimit,
     feePercent,
   })
 }
 
 // GET /merchants/me/wallet/withdrawals — newest first, plus how much of today's limit is used and the current fee %
 export async function getMyWithdrawals(req, res) {
-  const [withdrawals, withdrawnToday, settings] = await Promise.all([
-    WalletWithdrawal.find({ merchant: req.user.id }).sort({ createdAt: -1 }),
+  const [withdrawals, withdrawnToday, settings, merchant] = await Promise.all([
+    WalletWithdrawal.find({ merchant: req.user.id }).select('-accountNumber').sort({ createdAt: -1 }),
     pointsWithdrawnToday(req.user.id),
     getSettings(),
+    Merchant.findById(req.user.id).select('walletBalance walletOnHold'),
   ])
   res.json({
     success: true,
     withdrawals,
+    walletBalance: merchant?.walletBalance ?? 0,
+    walletOnHold: merchant?.walletOnHold ?? 0,
     withdrawnToday,
-    dailyLimit: DAILY_WITHDRAWAL_LIMIT,
+    minClaim: claimLimitsOf(settings).minPoints,
+    dailyLimit: claimLimitsOf(settings).dailyLimit,
     feePercent: settings.withdrawalFeePercent ?? 0,
   })
 }
@@ -794,20 +830,21 @@ export async function updateMyMerchant(req, res) {
   // Same % as now: nothing changes, so nothing is charged
   if (toPercent === fromPercent) return res.json({ success: true, merchant, feeCharged: 0 })
 
-  const notEnough = (balance) =>
+  // Points held for a payout request can't pay the fee
+  const notEnough = (m) =>
     new ApiError(
       400,
-      `Changing your discount costs ${DISCOUNT_CHANGE_FEE} pts, you have ${balance ?? 0} pts. Please recharge.`,
+      `Changing your discount costs ${DISCOUNT_CHANGE_FEE} pts, you have ${availablePoints(m)} pts available. Please recharge.`,
     )
-  if ((merchant.walletBalance ?? 0) < DISCOUNT_CHANGE_FEE) throw notEnough(merchant.walletBalance)
+  if (availablePoints(merchant) < DISCOUNT_CHANGE_FEE) throw notEnough(merchant)
 
   // Take the fee and set the new % in one step, only if the points are there, so quick repeat saves can't overspend
   const updated = await Merchant.findOneAndUpdate(
-    { _id: merchant._id, walletBalance: { $gte: DISCOUNT_CHANGE_FEE } },
+    { _id: merchant._id, ...hasAvailablePoints(DISCOUNT_CHANGE_FEE) },
     { $inc: { walletBalance: -DISCOUNT_CHANGE_FEE }, $set: { discountPercent: toPercent } },
     { returnDocument: 'after' },
   )
-  if (!updated) throw notEnough((await Merchant.findById(merchant._id).select('walletBalance'))?.walletBalance)
+  if (!updated) throw notEnough(await Merchant.findById(merchant._id).select('walletBalance walletOnHold'))
 
   try {
     await DiscountChange.create({
@@ -904,13 +941,15 @@ export async function issuePoints(req, res) {
   const discountPercent = merchant.discountPercent ?? 10
   const points = Math.floor((amount * discountPercent) / 100)
   if (points < 1) throw new ApiError(400, `At ${discountPercent}% this bill earns less than 1 point`)
-  // Check before emailing a code — the real check happens when the points are taken below
-  if (merchant.walletBalance < points) {
-    throw new ApiError(
+  // Check before emailing a code — the real check happens when the points are taken below.
+  // Points held for a payout request don't count.
+  const notEnoughToGive = (m) =>
+    new ApiError(
       400,
-      `Not enough points in your wallet: this needs ${points} pts, you have ${merchant.walletBalance} pts. Please recharge.`,
+      `Not enough points in your wallet: this needs ${points} pts, you have ${availablePoints(m)} pts available` +
+        `${m.walletOnHold ? ` (${m.walletOnHold} pts on hold for a payout request)` : ''}. Please recharge.`,
     )
-  }
+  if (availablePoints(merchant) < points) throw notEnoughToGive(merchant)
 
   let member = await Member.findOne({ email })
   const isNewMember = !member
@@ -933,18 +972,13 @@ export async function issuePoints(req, res) {
     }
   }
 
-  // Take the points only if they're there, in one step, so two quick submits can't overspend the wallet
+  // Take the points only if they're available (not held), in one step, so two quick submits can't overspend
   const updated = await Merchant.findOneAndUpdate(
-    { _id: merchant._id, walletBalance: { $gte: points } },
+    { _id: merchant._id, ...hasAvailablePoints(points) },
     { $inc: { walletBalance: -points } },
     { returnDocument: 'after' },
   )
-  if (!updated) {
-    throw new ApiError(
-      400,
-      `Not enough points in your wallet: this needs ${points} pts, you have ${merchant.walletBalance} pts. Please recharge.`,
-    )
-  }
+  if (!updated) throw notEnoughToGive((await Merchant.findById(merchant._id).select('walletBalance walletOnHold')) || merchant)
 
   // Split the points: 70% member, 10% whoever referred them, 20% ALEOS (30% to ALEOS if no one referred them)
   const [referrer, master] = await Promise.all([findReferrer(member), getMasterMerchant()])
@@ -1176,7 +1210,12 @@ export async function getMyPassbook(req, res) {
   const merchant = await Merchant.findById(req.user.id)
   if (!merchant) throw new ApiError(404, 'Merchant not found')
   const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200))
-  res.json({ success: true, walletBalance: merchant.walletBalance ?? 0, entries: await buildPassbook(merchant, limit) })
+  res.json({
+    success: true,
+    walletBalance: merchant.walletBalance ?? 0,
+    walletOnHold: merchant.walletOnHold ?? 0, // held for pending payout requests
+    entries: await buildPassbook(merchant, limit),
+  })
 }
 
 // The newest `limit` wallet movements of a merchant, each with the balance right after it
@@ -1190,7 +1229,8 @@ async function buildPassbook(merchant, limit = 200) {
       'member',
       'name email',
     ),
-    WalletWithdrawal.find({ merchant: merchant._id }, null, newest),
+    // Only settled payouts moved points; pending ones are just held and rejected ones never left
+    WalletWithdrawal.find({ merchant: merchant._id, status: 'paid' }, null, newest),
     Redemption.find({ merchant: merchant._id }, null, newest).populate('member', 'name email'),
     Transaction.find({ referrerMerchant: merchant._id, referrerPoints: { $gt: 0 } }, null, {
       sort: { date: -1 },
@@ -1228,7 +1268,7 @@ async function buildPassbook(merchant, limit = 200) {
     })),
     ...withdrawals.map((w) => ({
       id: `out-${w._id}`,
-      date: w.createdAt,
+      date: w.paidAt || w.createdAt, // when it was settled and the points left
       type: 'Withdrawal',
       details: `₹${w.amount.toLocaleString('en-IN')} to ${w.bankName || 'bank'} ··${w.accountLast4}${w.fee ? ` (fee ₹${w.fee})` : ''}`,
       reference: w.reference,
@@ -1418,7 +1458,7 @@ export async function getMerchantProfile(req, res) {
       Redemption.aggregate([{ $match: byMerchant }, { $group: { _id: null, count: { $sum: 1 }, points: { $sum: '$points' } } }]),
       WalletWithdrawal.find(byMerchant).sort({ createdAt: -1 }).limit(200),
       WalletWithdrawal.aggregate([
-        { $match: byMerchant },
+        { $match: { ...byMerchant, status: 'paid' } }, // settled payouts only
         { $group: { _id: null, count: { $sum: 1 }, points: { $sum: '$points' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' } } },
       ]),
       WalletPayment.find(byMerchant).sort({ createdAt: -1 }),

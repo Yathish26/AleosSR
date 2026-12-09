@@ -70,6 +70,15 @@ export function formatMerchantAddress({ address, city, state, pincode } = {}) {
   return pin ? (line ? `${line} - ${pin}` : pin) : line
 }
 
+// Points a merchant can use right now: the wallet minus points held for pending payout requests
+export const availablePoints = (merchant) => Math.max(0, (merchant?.walletBalance ?? 0) - (merchant?.walletOnHold ?? 0))
+
+// Query condition: the merchant has at least `points` available (not held). Use with $inc so the check and the
+// change happen in one step.
+export const hasAvailablePoints = (points) => ({
+  $expr: { $gte: [{ $subtract: ['$walletBalance', { $ifNull: ['$walletOnHold', 0] }] }, points] },
+})
+
 // Food businesses, which may give an FSSAI licence number when applying
 export const FSSAI_CATEGORIES = ['Restaurant & Cafe', 'Grocery & Supermarket']
 
@@ -148,6 +157,9 @@ const merchantSchema = new mongoose.Schema(
     },
     // Prepaid points the merchant can give out (₹1 recharged = 1 point); giving points takes them from here
     walletBalance: { type: Number, default: 0, min: 0 },
+    // Points held for payout requests waiting for the admin: still in walletBalance, but can't be given out or
+    // spent. Available to use = walletBalance − walletOnHold.
+    walletOnHold: { type: Number, default: 0, min: 0 },
     signupPayment: { type: mongoose.Schema.Types.ObjectId, ref: 'WalletPayment' },
     // New merchants wait for admin approval before they can issue points
     status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },

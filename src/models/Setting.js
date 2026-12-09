@@ -6,16 +6,34 @@ export const SIGNUP_RECHARGE_MIN = 1000
 export const SIGNUP_RECHARGE_MAX = 1000000
 export const SIGNUP_RECHARGE_MAX_OPTIONS = 6
 
+// Reimbursement claim limits until the admin changes them (points; 1 point = ₹1 before the deduction)
+export const DEFAULT_CLAIM_MIN_POINTS = 10000
+export const DEFAULT_CLAIM_DAILY_LIMIT = 15000
+export const CLAIM_LIMIT_MAX = 10000000
+
 // App-wide settings the admin can change from the admin dashboard. There is only ever one document.
 const settingSchema = new mongoose.Schema(
   {
     key: { type: String, default: 'app', unique: true },
-    // % kept from every merchant withdrawal: 2% of 1,000 points = ₹20 fee, ₹980 sent to the bank
+    // % kept from every merchant withdrawal (marketing reimbursement claim): 5% of 1,000 points = ₹50 fee,
+    // ₹950 sent to the bank
     withdrawalFeePercent: {
       type: Number,
-      default: 0,
+      default: 5,
       min: [0, 'Withdrawal fee cannot be negative'],
       max: [100, 'Withdrawal fee cannot be more than 100%'],
+    },
+    // Marketing reimbursement claims: each claim must be at least claimMinPoints, and a merchant can claim at most
+    // claimDailyLimit points per day (IST) in total. Pending and settled claims count; rejected ones don't.
+    claimMinPoints: {
+      type: Number,
+      default: DEFAULT_CLAIM_MIN_POINTS,
+      min: [1, 'Minimum claim must be at least 1 point'],
+    },
+    claimDailyLimit: {
+      type: Number,
+      default: DEFAULT_CLAIM_DAILY_LIMIT,
+      min: [1, 'Daily claim limit must be at least 1 point'],
     },
     // Amounts a new merchant can pick from when loading their wallet at sign-up (₹1 = 1 point), lowest first
     signupRechargeOptions: { type: [Number], default: () => [...DEFAULT_SIGNUP_RECHARGE_OPTIONS] },
