@@ -24,7 +24,15 @@ import {
   istDate,
   splitGst,
 } from '../utils/invoice.js'
-import { isEmailConfigured, sendMail } from '../utils/mailer.js'
+import { isEmailConfigured, memberLoginLink, sendMail } from '../utils/mailer.js'
+import {
+  expirePoints,
+  formatDMY,
+  isPointsExpiryEnabled,
+  pointsLotFields,
+  unusePoints,
+  usePoints,
+} from '../utils/pointsExpiry.js'
 import { signToken } from '../utils/token.js'
 import PaymentOrder from '../models/PaymentOrder.js'
 import {
@@ -687,6 +695,11 @@ export async function registerMerchant(req, res) {
   const googleBusinessLink = req.body.googleBusinessLink || undefined
   // Optional, and only kept for food businesses; empty = not provided
   const fssaiNumber = FSSAI_CATEGORIES.includes(category) ? String(req.body.fssaiNumber || '').trim() || undefined : undefined
+  // Reward % chosen at sign-up; not sent (older pages) = the usual 10%. Free here — only later changes cost points.
+  const discountPercent =
+    req.body.discountPercent === undefined || String(req.body.discountPercent).trim() === ''
+      ? 10
+      : parseDiscountPercent(req.body.discountPercent)
 
   if (email && (await Merchant.exists({ email }))) {
     throw new ApiError(409, 'A business is already registered with this email')
@@ -712,6 +725,7 @@ export async function registerMerchant(req, res) {
     state,
     pincode,
     googleBusinessLink,
+    discountPercent,
     tradeLicense: String(tradeLicense || '').trim() || undefined, // optional
     fssaiNumber,
     // Optional; empty = not provided. Spaces in Aadhaar ("1234 5678 9012") are ignored.
@@ -814,6 +828,55 @@ export async function updateMyMerchant(req, res) {
   res.json({ success: true, merchant: updated, feeCharged: DISCOUNT_CHANGE_FEE })
 }
 
+// Turns what the merchant typed into a full https link to their page, or '' to remove it. Accepts a full link,
+// one without https:// ("instagram.com/myshop"), or just the handle ("@myshop" / "myshop").
+function socialLink(value, { label, hosts, base }) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  if (raw.length > 300) throw new ApiError(400, `${label} link is too long`)
+  const handle = raw.replace(/^@/, '')
+  if (/^[\w.]+$/.test(handle) && !hosts.some((h) => handle.toLowerCase().startsWith(h))) return `${base}/${handle}`
+  let url
+  try {
+    url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
+  } catch {
+    throw new ApiError(400, `Please enter a valid ${label} link`)
+  }
+  const host = url.hostname.toLowerCase().replace(/^(www|m)\./, '')
+  if (!hosts.includes(host) || url.pathname.replace(/\/+$/, '') === '') {
+    throw new ApiError(400, `Please enter your ${label} page link, e.g. ${base}/yourshop`)
+  }
+  url.protocol = 'https:'
+  return url.toString()
+}
+
+// PATCH /merchants/me/socials  { facebookUrl, instagramUrl } — both optional, empty removes it. Free to change.
+export async function updateMySocials(req, res) {
+  const facebookUrl = socialLink(req.body.facebookUrl, {
+    label: 'Facebook',
+    hosts: ['facebook.com', 'fb.com'],
+    base: 'https://www.facebook.com',
+  })
+  const instagramUrl = socialLink(req.body.instagramUrl, {
+    label: 'Instagram',
+    hosts: ['instagram.com'],
+    base: 'https://www.instagram.com',
+  })
+  const $set = {}
+  const $unset = {}
+  for (const [key, val] of Object.entries({ facebookUrl, instagramUrl })) {
+    if (val) $set[key] = val
+    else $unset[key] = 1
+  }
+  const merchant = await Merchant.findByIdAndUpdate(
+    req.user.id,
+    { ...(Object.keys($set).length && { $set }), ...(Object.keys($unset).length && { $unset }) },
+    { returnDocument: 'after', runValidators: true },
+  )
+  if (!merchant) throw new ApiError(404, 'Merchant not found')
+  res.json({ success: true, merchant })
+}
+
 // GET /merchants/me/transactions
 export async function getMyMerchantTransactions(req, res) {
   const transactions = await Transaction.find({ merchant: req.user.id })
@@ -904,6 +967,7 @@ export async function issuePoints(req, res) {
       discountPercent,
       walletDebit: points,
       walletBalanceAfter: updated.walletBalance,
+      ...pointsLotFields(split.member), // the member's points are valid for 60 days from today
     })
   } catch (err) {
     await Merchant.updateOne({ _id: merchant._id }, { $inc: { walletBalance: points } }) // give the points back
@@ -918,7 +982,14 @@ export async function issuePoints(req, res) {
   await creditReferrerAndMaster({ transaction, referrer, master, split, member, merchant })
 
   // Tell the customer. A failed email is logged but doesn't undo the points.
-  const emailArgs = { merchant, points: split.member, amount, totalPoints: credited.totalPoints, isNewMember }
+  const emailArgs = {
+    merchant,
+    points: split.member,
+    amount,
+    totalPoints: credited.totalPoints,
+    isNewMember,
+    validUntil: isPointsExpiryEnabled() ? transaction.expiresAt : null,
+  }
   try {
     await sendMail({
       to: email,
@@ -978,6 +1049,7 @@ async function creditReferrerAndMaster({ transaction, referrer, master, split, m
         purchaseAmount: 0,
         pointsEarned: split.referrer,
         sourceTransaction: transaction._id,
+        ...pointsLotFields(split.referrer), // also valid for 60 days
       })
     } else if (referrer?.merchant && split.referrer > 0) {
       await Merchant.updateOne({ _id: referrer.merchant._id }, { $inc: { walletBalance: split.referrer } })
@@ -1007,8 +1079,10 @@ function normalizeCustomerEmail(value) {
 export async function lookupCustomer(req, res) {
   await findApprovedMerchantById(req.user.id)
   const email = normalizeCustomerEmail(req.query.email)
-  const member = await Member.findOne({ email }).select('name email totalPoints')
+  let member = await Member.findOne({ email }).select('name email totalPoints')
   if (!member) throw new ApiError(404, 'No ALEOS member found with this email')
+  // Points past their 60 days don't count
+  if (await expirePoints(member._id)) member = await Member.findById(member._id).select('name email totalPoints')
   res.json({ success: true, customer: { name: member.name, email: member.email, totalPoints: member.totalPoints } })
 }
 
@@ -1021,8 +1095,10 @@ export async function redeemPoints(req, res) {
   const points = Number(req.body.points)
   if (!Number.isInteger(points) || points < 1) throw new ApiError(400, 'Enter a whole number of points to redeem')
 
-  const member = await Member.findOne({ email })
+  let member = await Member.findOne({ email })
   if (!member) throw new ApiError(404, 'No ALEOS member found with this email')
+  // Points past their 60 days can't be used
+  if (await expirePoints(member._id)) member = await Member.findById(member._id)
   if (member.totalPoints < points) {
     throw new ApiError(400, `This member has only ${member.totalPoints} points`)
   }
@@ -1034,6 +1110,8 @@ export async function redeemPoints(req, res) {
     return res.status(202).json({ success: true, otpRequired: true, ...sent })
   }
   await consumeOtp(email, req.body.otp, 'redeem')
+  // Anything that lapsed while the member was reading the code
+  await expirePoints(member._id)
 
   // Take the points only if the member still has them, in one step
   const updatedMember = await Member.findOneAndUpdate(
@@ -1045,7 +1123,10 @@ export async function redeemPoints(req, res) {
 
   let updatedMerchant
   let redemption
+  let placed = 0
   try {
+    // Spend the soonest-expiring points first
+    placed = await usePoints(member._id, points)
     updatedMerchant = await Merchant.findByIdAndUpdate(merchant._id, { $inc: { walletBalance: points } }, { returnDocument: 'after' })
     redemption = await Redemption.create({
       member: member._id,
@@ -1058,6 +1139,7 @@ export async function redeemPoints(req, res) {
   } catch (err) {
     // Undo both sides so no points are lost
     await Member.updateOne({ _id: member._id }, { $inc: { totalPoints: points } })
+    if (placed) await unusePoints(member._id, placed)
     if (updatedMerchant) await Merchant.updateOne({ _id: merchant._id }, { $inc: { walletBalance: -points } })
     throw err
   }
@@ -1213,16 +1295,15 @@ function redeemEmailHtml({ merchant, points, totalPoints }) {
 </div>`
 }
 
-// Where customers log in — first CLIENT_ORIGIN entry, if set
-function loginLink() {
-  const origin = process.env.CLIENT_ORIGIN?.split(',')[0]?.trim()
-  return origin && origin !== '*' ? `${origin.replace(/\/$/, '')}/login` : null
-}
+// Where customers log in
+const loginLink = memberLoginLink
 
-function pointsEmailText({ merchant, points, amount, totalPoints, isNewMember }) {
+// validUntil: when these points expire (only while points expiry is on)
+function pointsEmailText({ merchant, points, amount, totalPoints, isNewMember, validUntil }) {
   const link = loginLink()
   return [
     `You earned ${points} reward points at ${merchant.businessName} on your ₹${amount.toLocaleString('en-IN')} purchase.`,
+    ...(validUntil ? [`These points are valid until ${formatDMY(validUntil)} — use them before then.`] : []),
     `Your ALEOS points balance is now ${totalPoints}.`,
     isNewMember
       ? `An ALEOS account has been created for you with this email. Log in${link ? ` at ${link}` : ''} with this email to add your name and see your points.`
@@ -1230,14 +1311,19 @@ function pointsEmailText({ merchant, points, amount, totalPoints, isNewMember })
   ].join('\n\n')
 }
 
-function pointsEmailHtml({ merchant, points, amount, totalPoints, isNewMember }) {
+function pointsEmailHtml({ merchant, points, amount, totalPoints, isNewMember, validUntil }) {
   const link = loginLink()
   const loginText = link ? `<a href="${escapeHtml(link)}" style="color:#1d4ed8;font-weight:700">Log in</a>` : 'Log in'
   return `
 <div style="font-family:Arial,Helvetica,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#0f172a">
   <div style="font-size:20px;font-weight:800;color:#1d4ed8;margin-bottom:16px">ALEOS</div>
   <p style="margin:0 0 12px;font-size:15px">You earned reward points at <strong>${escapeHtml(merchant.businessName)}</strong> on your ₹${amount.toLocaleString('en-IN')} purchase.</p>
-  <div style="font-size:28px;font-weight:800;background:#ecfdf5;color:#047857;border-radius:12px;padding:16px;text-align:center">+${points} points</div>
+  <div style="font-size:28px;font-weight:800;background:#ecfdf5;color:#047857;border-radius:12px;padding:16px;text-align:center">+${points} points</div>${
+    validUntil
+      ? `
+  <p style="margin:12px 0 0;font-size:14px;text-align:center;color:#334155">Promotional Credit Valid Until <strong>${formatDMY(validUntil)}</strong></p>`
+      : ''
+  }
   <p style="margin:16px 0 0;font-size:15px">Your points balance is now <strong>${totalPoints}</strong>.</p>
   <p style="margin:12px 0 0;font-size:13px;color:#64748b">${
     isNewMember

@@ -17,6 +17,7 @@ export const DRAFT_FIELDS = [
   'state',
   'pincode',
   'googleBusinessLink',
+  'discountPercent',
   'tradeLicense',
   'fssaiNumber',
   'aadhaarNumber',

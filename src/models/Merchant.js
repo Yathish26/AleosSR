@@ -101,6 +101,17 @@ const merchantSchema = new mongoose.Schema(
       trim: true,
       match: [/^https?:\/\/\S+$/, 'Google Business link must be a valid URL starting with http:// or https://'],
     },
+    // Optional social pages, set from the merchant dashboard (checked and tidied by updateMySocials)
+    facebookUrl: {
+      type: String,
+      trim: true,
+      match: [/^https:\/\/(www\.|m\.)?(facebook\.com|fb\.com)\/\S+$/i, 'Please enter a Facebook page link'],
+    },
+    instagramUrl: {
+      type: String,
+      trim: true,
+      match: [/^https:\/\/(www\.)?instagram\.com\/\S+$/i, 'Please enter an Instagram profile link'],
+    },
     // Optional trade licence number
     tradeLicense: { type: String, trim: true },
     // Optional owner ID numbers. Aadhaar is shown masked (last 4 digits) on admin screens.

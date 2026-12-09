@@ -55,6 +55,7 @@ import {
   registerMerchant,
   updateMerchantStatus,
   updateMyMerchant,
+  updateMySocials,
   verifyRecharge,
   verifySignupPayment,
   withdrawPoints,
@@ -106,6 +107,7 @@ router.post('/merchants/register', registerMerchant) // { businessName, ..., acc
 router.get('/merchants/me', merchantOnly, getMyMerchant)
 router.patch('/merchants/me', merchantOnly, updateMyMerchant) // { discountPercent }
 router.patch('/merchants/me/password', merchantOnly, setMerchantPassword) // { currentPassword?, newPassword }
+router.patch('/merchants/me/socials', merchantOnly, updateMySocials) // { facebookUrl, instagramUrl } — optional, '' removes
 router.get('/merchants/me/transactions', merchantOnly, getMyMerchantTransactions)
 router.post('/merchants/me/transactions', merchantOnly, issuePoints) // { email, purchaseAmount, otp? } — new email: 202 { otpRequired } first
 router.get('/merchants/me/wallet/payments', merchantOnly, getMyWalletPayments)

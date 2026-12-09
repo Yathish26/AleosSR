@@ -32,6 +32,12 @@ if (transporter) {
   console.log('Email: GMAIL_USER / GMAIL_APP_PASSWORD not set — emails will only be logged')
 }
 
+// Where members log in, for links in emails — the first CLIENT_ORIGIN entry, if set
+export function memberLoginLink() {
+  const origin = process.env.CLIENT_ORIGIN?.split(',')[0]?.trim()
+  return origin && origin !== '*' ? `${origin.replace(/\/$/, '')}/login` : null
+}
+
 // attachments: nodemailer's format, e.g. [{ filename: 'invoice.pdf', content: buffer }]
 // bcc: hidden copy, e.g. ALEOS's own inbox keeping a copy of every invoice
 export async function sendMail({ to, bcc, subject, text, html, attachments }) {

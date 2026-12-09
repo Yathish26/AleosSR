@@ -27,11 +27,22 @@ const transactionSchema = new mongoose.Schema(
     purchaseAmount: { type: Number, required: true, min: 0 },
     pointsEarned: { type: Number, required: true, min: 0 },
     date: { type: Date, default: Date.now },
+    // Points expiry (see utils/pointsExpiry.js): the member's points from this entry are valid until expiresAt
+    // (60 days after they were credited). pointsLeft = not yet used or expired; expiredPoints = how many lapsed.
+    // Redeeming uses the soonest-expiring points first. Older entries get these filled in when expiry is turned on.
+    expiresAt: { type: Date },
+    pointsLeft: { type: Number, min: 0 },
+    expiredPoints: { type: Number, min: 0 },
+    // When the member was emailed that these points expire within 7 days (so it's sent once)
+    expiryReminderAt: { type: Date },
   },
   { timestamps: true },
 )
 
 transactionSchema.index({ member: 1, date: -1 })
+// Finding a member's unused points by expiry date, and the hourly sweep of everything past its date
+transactionSchema.index({ member: 1, expiresAt: 1 }, { partialFilterExpression: { pointsLeft: { $gt: 0 } } })
+transactionSchema.index({ expiresAt: 1 }, { partialFilterExpression: { pointsLeft: { $gt: 0 } } })
 transactionSchema.index({ merchant: 1, date: -1 })
 
 export default mongoose.model('Transaction', transactionSchema)

@@ -15,6 +15,7 @@ import Transaction from '../models/Transaction.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeRegex } from '../utils/html.js'
 import { buildMemberPassbook } from './member.controller.js'
+import { expirePoints } from '../utils/pointsExpiry.js'
 
 // GET /admin/stats
 export async function getStats(req, res) {
@@ -68,9 +69,10 @@ export async function listMembers(req, res) {
 
 async function findMember(id) {
   if (!mongoose.isValidObjectId(id)) throw new ApiError(404, 'Member not found')
-  const member = await Member.findById(id)
-  if (!member) throw new ApiError(404, 'Member not found')
-  return member
+  if (!(await Member.exists({ _id: id }))) throw new ApiError(404, 'Member not found')
+  // Show the balance with any points past their 60 days already taken off
+  await expirePoints(id)
+  return Member.findById(id)
 }
 
 // GET /admin/members/:id — one member's details, totals, who referred them and who they referred

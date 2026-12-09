@@ -1,6 +1,8 @@
 import Member from '../models/Member.js'
+import PointsExpiry from '../models/PointsExpiry.js'
 import Transaction from '../models/Transaction.js'
 import ApiError from '../utils/ApiError.js'
+import { pointsLotFields } from '../utils/pointsExpiry.js'
 
 // Default reward rate: 10% of purchase amount, matching the frontend demo data
 const DEFAULT_POINTS_RATE = 0.1
@@ -23,6 +25,8 @@ export async function createTransaction(req, res) {
     purchaseAmount: amount,
     pointsEarned: points,
     ...(date && { date }),
+    // Valid for 60 days from the purchase date
+    ...pointsLotFields(points, date || new Date()),
   })
 
   await Member.updateOne({ _id: member._id }, { $inc: { totalPoints: points, totalSpent: amount } })
@@ -42,10 +46,15 @@ export async function deleteTransaction(req, res) {
   const transaction = await Transaction.findByIdAndDelete(req.params.id)
   if (!transaction) throw new ApiError(404, 'Transaction not found')
 
+  // Take back the points that are still unused: the ones already spent or expired have left the balance.
+  // Entries from before expiry tracking have no pointsLeft, so all their points come off as before.
+  const points = transaction.pointsLeft ?? transaction.pointsEarned
   await Member.updateOne(
     { _id: transaction.member },
-    { $inc: { totalPoints: -transaction.pointsEarned, totalSpent: -transaction.purchaseAmount } },
+    { $inc: { totalPoints: -points, totalSpent: -transaction.purchaseAmount } },
   )
+  // Its "Points expired" record goes with it, so the ledger still adds up
+  await PointsExpiry.deleteMany({ transaction: transaction._id })
 
   res.json({ success: true, message: 'Transaction deleted' })
 }

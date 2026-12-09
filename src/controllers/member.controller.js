@@ -1,18 +1,27 @@
 import Member from '../models/Member.js'
+import PointsExpiry from '../models/PointsExpiry.js'
 import Redemption from '../models/Redemption.js'
 import Transaction from '../models/Transaction.js'
 import ApiError from '../utils/ApiError.js'
+import { expirePoints, isPointsExpiryEnabled, nextPointsExpiry, POINTS_VALID_DAYS } from '../utils/pointsExpiry.js'
 
+// The logged-in member, with any points past their 60 days already taken off
 async function getCurrentMember(req) {
-  const member = await Member.findById(req.user.id)
-  if (!member) throw new ApiError(404, 'Member not found')
-  return member
+  if (!(await Member.exists({ _id: req.user.id }))) throw new ApiError(404, 'Member not found')
+  await expirePoints(req.user.id)
+  return Member.findById(req.user.id)
+}
+
+// What the dashboard shows about expiry: { enabled, validDays, next: { points, date } | null }
+export async function pointsExpirySummary(member) {
+  const enabled = isPointsExpiryEnabled()
+  return { enabled, validDays: POINTS_VALID_DAYS, next: enabled ? await nextPointsExpiry(member._id) : null }
 }
 
 // GET /members/me
 export async function getMe(req, res) {
   const member = await getCurrentMember(req)
-  res.json({ success: true, member })
+  res.json({ success: true, member, pointsExpiry: await pointsExpirySummary(member) })
 }
 
 // PATCH /members/me  { name }
@@ -52,15 +61,20 @@ export async function buildMemberPassbook(member, query = {}) {
 
   const earnedFilter = { member: member._id, pointsEarned: { $gt: 0 } }
   const usedFilter = { member: member._id }
+  const expiredFilter = { member: member._id }
 
   // The newest skip+limit rows of each kind are enough to know both this page and everything newer than it
-  const [earned, used, earnedCount, usedCount] = await Promise.all([
+  const [earned, used, expired, earnedCount, usedCount, expiredCount] = await Promise.all([
     Transaction.find(earnedFilter).sort({ date: -1 }).limit(skip + limit),
     Redemption.find(usedFilter).sort({ createdAt: -1 }).limit(skip + limit),
+    PointsExpiry.find(expiredFilter).sort({ date: -1 }).limit(skip + limit),
     Transaction.countDocuments(earnedFilter),
     Redemption.countDocuments(usedFilter),
+    PointsExpiry.countDocuments(expiredFilter),
   ])
-  const total = earnedCount + usedCount
+  const total = earnedCount + usedCount + expiredCount
+  const now = new Date()
+  const expiryOn = isPointsExpiryEnabled()
 
   const entries = [
     ...earned.map((t) => ({
@@ -73,6 +87,17 @@ export async function buildMemberPassbook(member, query = {}) {
           ? 'Someone you referred shopped here'
           : `₹${t.purchaseAmount.toLocaleString('en-IN')} purchase`,
       credit: t.pointsEarned,
+      // Expiry of these points (only once expiry is on and the entry has a date):
+      // expiresAt, pointsLeft (still usable), expiredPoints, and
+      // status 'active' (some left) | 'used' (all spent) | 'expired' (some lapsed, none left)
+      ...(expiryOn &&
+        t.expiresAt && {
+          expiresAt: t.expiresAt,
+          pointsLeft: t.pointsLeft ?? 0,
+          expiredPoints: t.expiredPoints ?? 0,
+          status:
+            (t.pointsLeft ?? 0) > 0 && t.expiresAt > now ? 'active' : (t.expiredPoints ?? 0) > 0 ? 'expired' : 'used',
+        }),
     })),
     ...used.map((r) => ({
       id: `used-${r._id}`,
@@ -81,6 +106,14 @@ export async function buildMemberPassbook(member, query = {}) {
       shopName: r.shopName,
       details: 'Redeemed at the shop',
       debit: r.points,
+    })),
+    ...expired.map((x) => ({
+      id: `expired-${x._id}`,
+      date: x.date,
+      type: 'Points expired',
+      shopName: x.shopName,
+      details: `Not used within ${POINTS_VALID_DAYS} days`,
+      debit: x.points,
     })),
   ]
     .sort((a, b) => new Date(b.date) - new Date(a.date))
@@ -95,6 +128,7 @@ export async function buildMemberPassbook(member, query = {}) {
 
   return {
     totalPoints: member.totalPoints ?? 0,
+    pointsExpiry: await pointsExpirySummary(member),
     entries: entries.slice(skip),
     page,
     limit,
