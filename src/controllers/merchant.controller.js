@@ -6,6 +6,7 @@ import Merchant, {
   getMasterMerchant,
   MERCHANT_CATEGORIES,
 } from '../models/Merchant.js'
+import DiscountChange from '../models/DiscountChange.js'
 import Redemption from '../models/Redemption.js'
 import { getSettings, signupRechargeOptionsOf } from '../models/Setting.js'
 import Transaction from '../models/Transaction.js'
@@ -487,14 +488,50 @@ function parseDiscountPercent(value) {
   return Math.round(percent * 100) / 100
 }
 
-// PATCH /merchants/me  { discountPercent }
+// Points taken from the merchant's wallet each time they change their discount %
+export const DISCOUNT_CHANGE_FEE = 100
+
+// PATCH /merchants/me  { discountPercent } — each change costs DISCOUNT_CHANGE_FEE points from the wallet
 export async function updateMyMerchant(req, res) {
   const merchant = await Merchant.findById(req.user.id)
   if (!merchant) throw new ApiError(404, 'Merchant not found')
-  merchant.discountPercent = parseDiscountPercent(req.body.discountPercent)
-  // Only validate what changed — older merchants were saved before some fields were required
-  await merchant.save({ validateModifiedOnly: true })
-  res.json({ success: true, merchant })
+  const fromPercent = merchant.discountPercent ?? 10
+  const toPercent = parseDiscountPercent(req.body.discountPercent)
+  // Same % as now: nothing changes, so nothing is charged
+  if (toPercent === fromPercent) return res.json({ success: true, merchant, feeCharged: 0 })
+
+  const notEnough = (balance) =>
+    new ApiError(
+      400,
+      `Changing your discount costs ${DISCOUNT_CHANGE_FEE} pts, you have ${balance ?? 0} pts. Please recharge.`,
+    )
+  if ((merchant.walletBalance ?? 0) < DISCOUNT_CHANGE_FEE) throw notEnough(merchant.walletBalance)
+
+  // Take the fee and set the new % in one step, only if the points are there, so quick repeat saves can't overspend
+  const updated = await Merchant.findOneAndUpdate(
+    { _id: merchant._id, walletBalance: { $gte: DISCOUNT_CHANGE_FEE } },
+    { $inc: { walletBalance: -DISCOUNT_CHANGE_FEE }, $set: { discountPercent: toPercent } },
+    { returnDocument: 'after' },
+  )
+  if (!updated) throw notEnough((await Merchant.findById(merchant._id).select('walletBalance'))?.walletBalance)
+
+  try {
+    await DiscountChange.create({
+      merchant: merchant._id,
+      fromPercent,
+      toPercent,
+      points: DISCOUNT_CHANGE_FEE,
+      walletBalanceAfter: updated.walletBalance,
+    })
+  } catch (err) {
+    // Couldn't record it: put the points and the old % back
+    await Merchant.updateOne(
+      { _id: merchant._id },
+      { $inc: { walletBalance: DISCOUNT_CHANGE_FEE }, $set: { discountPercent: fromPercent } },
+    )
+    throw err
+  }
+  res.json({ success: true, merchant: updated, feeCharged: DISCOUNT_CHANGE_FEE })
 }
 
 // GET /merchants/me/transactions
@@ -785,7 +822,7 @@ async function buildPassbook(merchant, limit = 200) {
   const newest = { sort: { createdAt: -1 }, limit }
   const memberName = (m) => (m ? m.name || m.email : 'a removed member')
 
-  const [payments, bills, withdrawals, redemptions, referralShares, masterShares] = await Promise.all([
+  const [payments, bills, withdrawals, redemptions, referralShares, masterShares, discountChanges] = await Promise.all([
     WalletPayment.find({ merchant: merchant._id }, null, newest),
     Transaction.find({ merchant: merchant._id, walletDebit: { $gt: 0 } }, null, { sort: { date: -1 }, limit }).populate(
       'member',
@@ -800,6 +837,7 @@ async function buildPassbook(merchant, limit = 200) {
     merchant.isMaster
       ? Transaction.find({ masterPoints: { $gt: 0 } }, null, { sort: { date: -1 }, limit })
       : [],
+    DiscountChange.find({ merchant: merchant._id, points: { $gt: 0 } }, null, newest),
   ])
 
   const entries = [
@@ -857,6 +895,13 @@ async function buildPassbook(merchant, limit = 200) {
       type: 'ALEOS share',
       details: `From a bill at ${t.shopName}`,
       credit: t.masterPoints,
+    })),
+    ...discountChanges.map((c) => ({
+      id: `disc-${c._id}`,
+      date: c.createdAt,
+      type: 'Discount change',
+      details: `Discount changed from ${c.fromPercent}% to ${c.toPercent}%`,
+      debit: c.points,
     })),
   ]
     .sort((a, b) => new Date(b.date) - new Date(a.date))

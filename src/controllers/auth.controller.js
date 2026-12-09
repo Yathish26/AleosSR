@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import Member from '../models/Member.js'
-import Merchant from '../models/Merchant.js'
+import Merchant, { MASTER_MERCHANT_ID } from '../models/Merchant.js'
 import Otp from '../models/Otp.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeHtml } from '../utils/html.js'
@@ -132,13 +132,13 @@ export async function joinMember(req, res) {
   const mobile = String(req.body.mobile || '').trim()
   const address = String(req.body.address || '').trim()
   const pincode = String(req.body.pincode || '').trim()
-  const referralCode = String(req.body.referralCode || '').trim().toUpperCase()
+  // No referral code → the member joins under the ALEOS master merchant
+  const referralCode = String(req.body.referralCode || '').trim().toUpperCase() || MASTER_MERCHANT_ID
 
   if (!name) throw new ApiError(400, 'Name is required')
   if (!MOBILE_RE.test(mobile)) throw new ApiError(400, 'Please enter a valid 10-digit mobile number')
   if (!address) throw new ApiError(400, 'Address is required')
   if (!/^\d{6}$/.test(pincode)) throw new ApiError(400, 'Please enter a valid 6-digit pincode')
-  if (!referralCode) throw new ApiError(400, 'Referral code is required')
 
   // A valid code is the root code, a member's own code, or an approved merchant's Merchant ID
   const validCode =
