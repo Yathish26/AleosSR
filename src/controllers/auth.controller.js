@@ -4,6 +4,7 @@ import Merchant, { MASTER_MERCHANT_ID } from '../models/Merchant.js'
 import MerchantSignupDraft, { DRAFT_FIELDS } from '../models/MerchantSignupDraft.js'
 import Otp from '../models/Otp.js'
 import WalletPayment from '../models/WalletPayment.js'
+import { checkPasswordRules } from '../utils/password.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeHtml } from '../utils/html.js'
 import { isEmailConfigured, sendMail } from '../utils/mailer.js'
@@ -58,16 +59,25 @@ function otpEmailHtml(code, expiryMinutes, intro) {
 </div>`
 }
 
+// How far a sign-up got, as the sign-up page shows it: each of the 6 steps reached counts; paid = 90% (only
+// Submit left). Keep in step with progressPercent in the website's JoinMerchant page.
+const SIGNUP_STEPS = 6
+function signupProgressPercent(step = 0, paid = false) {
+  return paid ? 90 : Math.round((Math.min(Math.max(step || 0, 0), SIGNUP_STEPS - 1) / SIGNUP_STEPS) * 100)
+}
+
 // No merchant account for this email: if they started signing up (verified the email, or even paid) but never
 // pressed Submit, say so and point them back to the sign-up instead of "no account found"
 async function throwNoMerchant(email) {
-  const started =
-    (await MerchantSignupDraft.exists({ email })) ||
-    (await WalletPayment.exists({ kind: 'signup', email, merchant: { $exists: false } }))
-  if (started) {
+  const [draft, paid] = await Promise.all([
+    MerchantSignupDraft.findOne({ email }).select('step'),
+    WalletPayment.exists({ kind: 'signup', email, merchant: { $exists: false } }),
+  ])
+  if (draft || paid) {
+    const percent = signupProgressPercent(draft?.step, Boolean(paid))
     throw new ApiError(
       409,
-      'Your merchant sign-up isn’t finished yet. Continue it with this email and press Submit to send your application.',
+      `Your merchant sign-up is ${percent}% done but not submitted yet. Continue it with this email and press Submit to send your application.`,
       'SIGNUP_INCOMPLETE',
     )
   }
@@ -86,11 +96,15 @@ async function findApprovedMerchant(email) {
 // POST /auth/otp/send  { email, purpose: 'join' | 'login' | 'merchant-join' | 'merchant-login' }
 export async function sendOtp(req, res) {
   const email = normalizeEmail(req.body.email)
-  const purpose = ['login', 'merchant-join', 'merchant-login'].includes(req.body.purpose) ? req.body.purpose : 'join'
+  const purpose = ['login', 'merchant-join', 'merchant-login', 'merchant-reset'].includes(req.body.purpose)
+    ? req.body.purpose
+    : 'join'
   const account = purpose.startsWith('merchant-') ? 'merchant' : 'member'
 
   if (purpose === 'merchant-login') {
     await findApprovedMerchant(email)
+  } else if (purpose === 'merchant-reset') {
+    await findMerchantForReset(email)
   } else if (purpose === 'merchant-join') {
     if (await Merchant.exists({ email })) throw new ApiError(409, 'A business is already registered with this email')
   } else {
@@ -234,12 +248,38 @@ export async function loginMerchantWithPassword(req, res) {
   res.json({ success: true, token: signToken(merchant._id, 'merchant'), merchant })
 }
 
+// A merchant who may reset their password: any registered merchant (pending ones too, so they have it ready
+// for when they're approved) except the ALEOS master account
+async function findMerchantForReset(email) {
+  const merchant = await Merchant.findOne({ email })
+  if (!merchant) await throwNoMerchant(email)
+  if (merchant.isMaster) throw new ApiError(403, 'The ALEOS master account has no password login')
+  return merchant
+}
+
+// POST /auth/merchant/reset-password  { email, otp, newPassword } — "Forgot password": the emailed code (sent with
+// purpose 'merchant-reset') proves the email, then the new password replaces the old one. Doesn't log in.
+export async function resetMerchantPassword(req, res) {
+  const email = normalizeEmail(req.body.email)
+  const found = await findMerchantForReset(email)
+  // Check the new password before using up the code, so a weak one doesn't cost a new OTP
+  checkPasswordRules(req.body.newPassword)
+  await consumeOtp(email, req.body.otp, 'merchant')
+
+  const merchant = await Merchant.findById(found._id).select('+passwordHash +failedLogins +loginLockedUntil')
+  await merchant.setPassword(req.body.newPassword) // also clears any wrong-password lock
+  await merchant.save({ validateModifiedOnly: true })
+  res.json({ success: true, message: 'Password reset. You can now log in with your email and new password.' })
+}
+
 // PATCH /merchants/me/password  { currentPassword?, newPassword }
 // Sets a password for the logged-in merchant. Changing an existing one needs the current password; setting the
 // first one doesn't (merchants who signed up before passwords existed log in with an email OTP).
 export async function setMerchantPassword(req, res) {
   const merchant = await Merchant.findById(req.user.id).select('+passwordHash +failedLogins +loginLockedUntil')
   if (!merchant) throw new ApiError(404, 'Merchant not found')
+  // The ALEOS master account is opened from the admin login only
+  if (merchant.isMaster) throw new ApiError(403, 'The ALEOS master account has no password login')
   if (merchant.hasPassword) {
     if (!req.body.currentPassword) throw new ApiError(400, 'Please enter your current password')
     try {

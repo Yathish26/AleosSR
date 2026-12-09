@@ -4,22 +4,49 @@ import PDFDocument from 'pdfkit'
 // ALEOS logo shown at the top of the invoice (a copy of the website's public/title.png)
 const LOGO_PATH = new URL('../../assets/title.png', import.meta.url)
 const logo = fs.existsSync(LOGO_PATH) ? fs.readFileSync(LOGO_PATH) : null
+// Also shown at the top of the invoice email (attached inline)
+export const invoiceLogo = logo
 
 // Tax invoice PDF for a wallet payment (sign-up top-up or recharge).
-// Seller details come from .env (all optional): INVOICE_COMPANY_NAME, INVOICE_ADDRESS, INVOICE_GSTIN, INVOICE_EMAIL.
+// The seller ("From") is the business behind ALEOS: name and address as on its Udyam registration certificate.
+// .env can override any of it: INVOICE_COMPANY_NAME, INVOICE_ADDRESS (lines separated by "|"), INVOICE_GSTIN,
+// INVOICE_EMAIL.
 // The built-in PDF fonts have no ₹ sign, so amounts are written as "Rs.".
 
+const SELLER = {
+  name: 'RIDDHI SREE AGENCIES',
+  // Official address of the enterprise, as on its Udyam registration certificate
+  address: [
+    '#5-168B16, SES Master, 1st Floor',
+    'Marpady Village, Moodabidri',
+    'Dakshina Kannada, Karnataka - 574227',
+  ],
+  gstin: '29CZFPB6288M2ZO', // from the GST registration certificate
+  email: 'aleosofficials@gmail.com',
+}
+
+// The "From" details, also used by the invoice email
+export const invoiceSeller = () => seller()
+
+// 18% GST as CGST 9% + SGST 9%; any odd paisa goes to SGST so the two always add up to the GST paid
+export function splitGst(gst = 0) {
+  const cgst = Math.round((gst / 2) * 100) / 100
+  return { cgst, sgst: Math.round((gst - cgst) * 100) / 100 }
+}
+
 const seller = () => ({
-  name: process.env.INVOICE_COMPANY_NAME?.trim() || 'ALEOS',
-  address: process.env.INVOICE_ADDRESS?.trim() || '',
-  gstin: process.env.INVOICE_GSTIN?.trim() || '',
-  email: process.env.INVOICE_EMAIL?.trim() || process.env.GMAIL_USER?.trim() || '',
+  name: process.env.INVOICE_COMPANY_NAME?.trim() || SELLER.name,
+  address: process.env.INVOICE_ADDRESS?.trim()
+    ? process.env.INVOICE_ADDRESS.split('|').map((l) => l.trim()).filter(Boolean)
+    : SELLER.address,
+  gstin: process.env.INVOICE_GSTIN?.trim() || SELLER.gstin,
+  email: process.env.INVOICE_EMAIL?.trim() || SELLER.email,
 })
 
 const money = (n) =>
   `Rs. ${(n ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
-const istDate = (d) =>
+export const istDate = (d) =>
   new Date(d).toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
     day: '2-digit',
@@ -55,29 +82,38 @@ export function buildInvoicePdf(payment, { billTo } = {}) {
     if (logo) doc.image(logo, left - 4, 34, { width: 150 })
     else doc.fillColor('#1d4ed8').font('Helvetica-Bold').fontSize(24).text(s.name, left, 50)
     doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(16).text('TAX INVOICE', left, 50, { width, align: 'right' })
-    doc.font('Helvetica').fontSize(9).fillColor('#475569')
-    let y = 82
-    for (const line of [s.address, s.gstin && `GSTIN: ${s.gstin}`, s.email].filter(Boolean)) {
-      doc.text(line, left, y, { width: width / 2 })
-      y = doc.y + 2
-    }
     doc
+      .font('Helvetica')
       .fontSize(10)
       .fillColor('#0f172a')
       .text(`Invoice No: ${invoiceNumber(payment)}`, left, 82, { width, align: 'right' })
       .text(`Date: ${istDate(payment.createdAt)}`, { width, align: 'right' })
       .text(`Payment Ref: ${payment.reference}`, { width, align: 'right' })
 
-    // Bill to
-    y = Math.max(y, doc.y) + 20
+    // From (seller) on the left, Bill To (merchant) on the right
+    let y = Math.max(doc.y, 96) + 16
     doc.moveTo(left, y).lineTo(right, y).strokeColor('#e2e8f0').stroke()
     y += 12
-    doc.font('Helvetica-Bold').fontSize(10).fillColor('#64748b').text('BILL TO', left, y)
-    doc.font('Helvetica').fontSize(11).fillColor('#0f172a')
-    for (const line of [billTo?.name, billTo?.address, payment.email].filter(Boolean)) doc.text(line)
+    const half = width / 2 - 10
+    const billX = left + width / 2 + 10
+
+    doc.font('Helvetica-Bold').fontSize(10).fillColor('#64748b').text('FROM', left, y)
+    doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a').text(s.name, left, doc.y + 2, { width: half })
+    doc.font('Helvetica').fontSize(9.5).fillColor('#334155')
+    for (const line of s.address) doc.text(line, { width: half })
+    if (s.gstin) doc.text(`GSTIN: ${s.gstin}`, { width: half })
+    if (s.email) doc.text(`Email: ${s.email}`, { width: half })
+    const fromBottom = doc.y
+
+    doc.font('Helvetica-Bold').fontSize(10).fillColor('#64748b').text('BILL TO', billX, y)
+    doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a')
+    if (billTo?.name) doc.text(billTo.name, billX, doc.y + 2, { width: half })
+    doc.font('Helvetica').fontSize(9.5).fillColor('#334155')
+    if (billTo?.address) doc.text(billTo.address, billX, doc.y, { width: half })
+    doc.text(`Email: ${payment.email}`, billX, doc.y, { width: half })
 
     // Items table
-    y = doc.y + 20
+    y = Math.max(fromBottom, doc.y) + 20
     // Description, Points (70 wide), Rate (80 wide), Amount (92 wide, 8 padding at the right edge)
     const cols = [left, right - 260, right - 180, right - 100]
     doc.rect(left, y, width, 24).fill('#f1f5f9')
@@ -98,9 +134,7 @@ export function buildInvoicePdf(payment, { billTo } = {}) {
     doc.moveTo(left, y).lineTo(right, y).strokeColor('#e2e8f0').stroke()
 
     // Totals
-    // 18% GST shown as CGST 9% + SGST 9%; any odd paisa goes to SGST so the two always add up to the GST paid
-    const cgst = Math.round(((payment.gst ?? 0) / 2) * 100) / 100
-    const sgst = Math.round(((payment.gst ?? 0) - cgst) * 100) / 100
+    const { cgst, sgst } = splitGst(payment.gst ?? 0)
     const rows = [
       ['Taxable value', payment.rechargeAmount],
       ['CGST @ 9%', cgst],

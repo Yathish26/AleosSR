@@ -16,7 +16,14 @@ import WalletPayment from '../models/WalletPayment.js'
 import WalletWithdrawal from '../models/WalletWithdrawal.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeHtml, escapeRegex } from '../utils/html.js'
-import { buildInvoicePdf, invoiceNumber } from '../utils/invoice.js'
+import {
+  buildInvoicePdf,
+  invoiceLogo,
+  invoiceNumber,
+  invoiceSeller,
+  istDate,
+  splitGst,
+} from '../utils/invoice.js'
 import { isEmailConfigured, sendMail } from '../utils/mailer.js'
 import { signToken } from '../utils/token.js'
 import PaymentOrder from '../models/PaymentOrder.js'
@@ -262,19 +269,23 @@ async function sendInvoiceNow(payment) {
   const rs = (n) => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
   try {
     if (!isEmailConfigured) throw new Error('email sending is not set up (GMAIL_USER / GMAIL_APP_PASSWORD)')
-    const pdf = await buildInvoicePdf(payment, { billTo: await billToFor(payment) })
+    const billTo = await billToFor(payment)
+    const pdf = await buildInvoicePdf(payment, { billTo })
     // ALEOS keeps a copy of every invoice: INVOICE_COPY_TO in .env, else the Gmail account that sends it
     const copyTo = process.env.INVOICE_COPY_TO?.trim() || process.env.GMAIL_USER?.trim()
     await sendMail({
       to: payment.email,
       bcc: copyTo && copyTo.toLowerCase() !== payment.email.toLowerCase() ? copyTo : undefined,
       subject: `Your ALEOS invoice ${number} — ${rs(payment.amount)} paid`,
-      text:
-        `Thank you for your payment of ${rs(payment.amount)} (${rs(payment.rechargeAmount)} + ${rs(payment.gst)} GST). ` +
-        `${payment.points.toLocaleString('en-IN')} points are on your account. Payment ref: ${payment.reference}. ` +
-        `Your invoice ${number} is attached.`,
-      html: invoiceEmailHtml(payment, number),
-      attachments: [{ filename: `ALEOS-Invoice-${number}.pdf`, content: pdf, contentType: 'application/pdf' }],
+      text: invoiceEmailText(payment, number, billTo),
+      html: invoiceEmailHtml(payment, number, billTo),
+      attachments: [
+        { filename: `ALEOS-Invoice-${number}.pdf`, content: pdf, contentType: 'application/pdf' },
+        // The logo at the top of the email (shown inline, not as a separate file)
+        ...(invoiceLogo
+          ? [{ filename: 'aleos-logo.png', content: invoiceLogo, contentType: 'image/png', cid: 'aleos-logo', contentDisposition: 'inline' }]
+          : []),
+      ],
     })
     payment.invoiceEmailedAt = new Date()
     payment.invoiceEmailError = undefined
@@ -304,15 +315,107 @@ const invoiceStatus = (payment) => ({
   email: payment.email,
 })
 
-function invoiceEmailHtml(payment, number) {
-  const rs = (n) => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+const emailRupees = (n) =>
+  `₹${(n ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+
+// Plain-text version of the invoice email
+export function invoiceEmailText(payment, number, billTo) {
+  const s = invoiceSeller()
+  const { cgst, sgst } = splitGst(payment.gst ?? 0)
+  return [
+    `TAX INVOICE ${number}`,
+    `Date: ${istDate(payment.createdAt)} | Payment Ref: ${payment.reference}`,
+    '',
+    `FROM: ${s.name}, ${s.address.join(', ')}${s.gstin ? ` | GSTIN: ${s.gstin}` : ''} | ${s.email}`,
+    `BILL TO: ${[billTo?.name, billTo?.address, payment.email].filter(Boolean).join(', ')}`,
+    '',
+    `ALEOS promotional credits: ${payment.points.toLocaleString('en-IN')} points x Rs. 1.00 = ${emailRupees(payment.rechargeAmount)}`,
+    `CGST @ 9%: ${emailRupees(cgst)} | SGST @ 9%: ${emailRupees(sgst)}`,
+    `Total paid: ${emailRupees(payment.amount)}`,
+    '',
+    'The invoice PDF is attached.',
+  ].join('\n')
+}
+
+// The email itself looks like the invoice: logo, From / Bill To, the line item and CGST + SGST totals.
+// The same invoice is attached as a PDF.
+export function invoiceEmailHtml(payment, number, billTo) {
+  const s = invoiceSeller()
+  const { cgst, sgst } = splitGst(payment.gst ?? 0)
+  const esc = escapeHtml
+  const muted = 'color:#64748b;font-size:11px;font-weight:700;letter-spacing:.5px'
+  const small = 'font-size:12px;color:#334155;line-height:1.5'
+  const row = (label, value) =>
+    `<tr><td style="padding:4px 0;text-align:right;color:#334155;font-size:13px">${label}</td>` +
+    `<td style="padding:4px 0 4px 24px;text-align:right;color:#334155;font-size:13px;white-space:nowrap">${value}</td></tr>`
   return `
-<div style="font-family:Arial,Helvetica,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#0f172a">
-  <div style="font-size:20px;font-weight:800;color:#1d4ed8;margin-bottom:16px">ALEOS</div>
-  <p style="margin:0 0 12px;font-size:15px">Thank you for your payment. Your invoice <strong>${escapeHtml(number)}</strong> is attached.</p>
-  <div style="font-size:28px;font-weight:800;background:#eff6ff;color:#1d4ed8;border-radius:12px;padding:16px;text-align:center">${rs(payment.amount)} paid</div>
-  <p style="margin:16px 0 0;font-size:14px">${rs(payment.rechargeAmount)} + ${rs(payment.gst)} GST · ${payment.points.toLocaleString('en-IN')} points</p>
-  <p style="margin:8px 0 0;font-size:13px;color:#64748b">Payment ref: ${escapeHtml(payment.reference)}</p>
+<div style="background:#f1f5f9;padding:24px 12px;font-family:Arial,Helvetica,sans-serif;color:#0f172a">
+<div style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:12px;padding:28px">
+  <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">
+    <tr>
+      <td style="vertical-align:top">${
+        invoiceLogo
+          ? '<img src="cid:aleos-logo" alt="ALEOS" width="150" style="display:block;width:150px;height:auto" />'
+          : `<div style="font-size:24px;font-weight:800;color:#061e52">${esc(s.name)}</div>`
+      }</td>
+      <td style="vertical-align:top;text-align:right">
+        <div style="font-size:18px;font-weight:800">TAX INVOICE</div>
+        <div style="${small};margin-top:6px">Invoice No: ${esc(number)}<br />Date: ${esc(istDate(payment.createdAt))}<br />Payment Ref: ${esc(payment.reference)}</div>
+      </td>
+    </tr>
+  </table>
+  <div style="border-top:1px solid #e2e8f0;margin:18px 0 14px"></div>
+  <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">
+    <tr>
+      <td style="vertical-align:top;width:50%;padding-right:12px">
+        <div style="${muted}">FROM</div>
+        <div style="font-size:14px;font-weight:700;margin:3px 0">${esc(s.name)}</div>
+        <div style="${small}">${s.address.map(esc).join('<br />')}${s.gstin ? `<br />GSTIN: ${esc(s.gstin)}` : ''}${
+          s.email ? `<br />Email: ${esc(s.email)}` : ''
+        }</div>
+      </td>
+      <td style="vertical-align:top;width:50%;padding-left:12px">
+        <div style="${muted}">BILL TO</div>
+        ${billTo?.name ? `<div style="font-size:14px;font-weight:700;margin:3px 0">${esc(billTo.name)}</div>` : ''}
+        <div style="${small}">${billTo?.address ? `${esc(billTo.address)}<br />` : ''}Email: ${esc(payment.email)}</div>
+      </td>
+    </tr>
+  </table>
+  <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:20px">
+    <tr style="background:#f1f5f9">
+      <td style="padding:9px 10px;font-size:13px;font-weight:700;color:#334155">Description</td>
+      <td style="padding:9px 10px;font-size:13px;font-weight:700;color:#334155;text-align:right">Points</td>
+      <td style="padding:9px 10px;font-size:13px;font-weight:700;color:#334155;text-align:right">Rate</td>
+      <td style="padding:9px 10px;font-size:13px;font-weight:700;color:#334155;text-align:right">Amount</td>
+    </tr>
+    <tr>
+      <td style="padding:10px;font-size:13px;border-bottom:1px solid #e2e8f0">ALEOS promotional credits</td>
+      <td style="padding:10px;font-size:13px;border-bottom:1px solid #e2e8f0;text-align:right">${payment.points.toLocaleString('en-IN')}</td>
+      <td style="padding:10px;font-size:13px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap">${emailRupees(
+        payment.rechargeAmount / (payment.points || 1),
+      )}</td>
+      <td style="padding:10px;font-size:13px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap">${emailRupees(
+        payment.rechargeAmount,
+      )}</td>
+    </tr>
+  </table>
+  <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:12px 0 0 auto">
+    ${row('Taxable value', emailRupees(payment.rechargeAmount))}
+    ${row('CGST @ 9%', emailRupees(cgst))}
+    ${row('SGST @ 9%', emailRupees(sgst))}
+    ${payment.convenienceFee ? row('Convenience fee', emailRupees(payment.convenienceFee)) : ''}
+    <tr><td colspan="2" style="padding-top:8px"></td></tr>
+    <tr style="background:#061e52">
+      <td style="padding:10px 0 10px 16px;text-align:right;color:#ffffff;font-size:15px;font-weight:700">Total paid</td>
+      <td style="padding:10px 16px 10px 24px;text-align:right;color:#ffffff;font-size:15px;font-weight:700;white-space:nowrap">${emailRupees(
+        payment.amount,
+      )}</td>
+    </tr>
+  </table>
+  <p style="margin:22px 0 0;font-size:12px;color:#64748b">${payment.points.toLocaleString(
+    'en-IN',
+  )} promotional credit points (1 point per ₹1 of taxable value). The same invoice is attached as a PDF. This is a computer-generated invoice and needs no signature.</p>
+</div>
 </div>`
 }
 
@@ -568,7 +671,7 @@ export async function getMyWalletPayments(req, res) {
 // POST /merchants/register
 //   { businessName, ownerName, category, email, mobile, address, city, state, pincode, googleBusinessLink?,
 //     tradeLicense?, fssaiNumber?, aadhaarNumber?, panNumber?, bankName, accountHolderName, ifsc, accountNumber,
-//     password?, signupPaymentId, otp }
+//     password, signupPaymentId, otp }
 export async function registerMerchant(req, res) {
   const { businessName, ownerName, category, mobile, address, city, tradeLicense, bankName, accountHolderName } =
     req.body
@@ -621,8 +724,10 @@ export async function registerMerchant(req, res) {
     walletBalance: payment.points,
     signupPayment: payment._id,
   })
-  // Login password: optional until the sign-up page sends one (step 2); checked before the OTP is used up
-  if (req.body.password) await merchant.setPassword(req.body.password)
+  // Login password (required for new sign-ups); checked before the OTP is used up so a weak one doesn't cost
+  // the merchant a new code
+  if (!req.body.password) throw new ApiError(400, 'Please create a password for your merchant login')
+  await merchant.setPassword(req.body.password)
   await merchant.validate()
   await consumeOtp(email, req.body.otp, 'merchant')
   // Retry with a fresh ID on the (very unlikely) chance the random one is already taken
