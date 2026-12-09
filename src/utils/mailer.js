@@ -13,6 +13,10 @@ const transporter =
         port: 465,
         secure: true,
         auth: { user, pass },
+        // Fail within seconds, not minutes, so a payment page waiting on an invoice email isn't stuck
+        connectionTimeout: 15000,
+        greetingTimeout: 10000,
+        socketTimeout: 30000,
       })
     : null
 
@@ -28,11 +32,14 @@ if (transporter) {
   console.log('Email: GMAIL_USER / GMAIL_APP_PASSWORD not set — emails will only be logged')
 }
 
-export async function sendMail({ to, subject, text, html }) {
+// attachments: nodemailer's format, e.g. [{ filename: 'invoice.pdf', content: buffer }]
+// bcc: hidden copy, e.g. ALEOS's own inbox keeping a copy of every invoice
+export async function sendMail({ to, bcc, subject, text, html, attachments }) {
   if (!transporter) {
-    console.log(`[email not configured] To: ${to} | ${subject} | ${text}`)
+    const files = attachments?.length ? ` | attachments: ${attachments.map((a) => a.filename).join(', ')}` : ''
+    console.log(`[email not configured] To: ${to}${bcc ? ` (bcc ${bcc})` : ''} | ${subject} | ${text}${files}`)
     return
   }
   const fromName = process.env.MAIL_FROM_NAME?.trim() || 'ALEOS'
-  await transporter.sendMail({ from: `"${fromName}" <${user}>`, to, subject, text, html })
+  await transporter.sendMail({ from: `"${fromName}" <${user}>`, to, bcc, subject, text, html, attachments })
 }

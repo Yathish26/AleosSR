@@ -23,6 +23,7 @@ export function errorHandler(err, req, res, next) {
   res.status(statusCode).json({
     success: false,
     message,
+    ...(typeof err.code === 'string' && { code: err.code }),
     ...(process.env.NODE_ENV === 'development' && statusCode === 500 && { stack: err.stack }),
   })
 }

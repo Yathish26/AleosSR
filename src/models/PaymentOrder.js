@@ -15,6 +15,9 @@ const paymentOrderSchema = new mongoose.Schema(
     gst: { type: Number, default: 0, min: 0 },
     amount: { type: Number, required: true, min: 0 },
     points: { type: Number, required: true, min: 0 },
+    // Sign-up only: business name and address typed on the form, for the invoice's Bill To
+    billingName: { type: String, trim: true, maxlength: 200 },
+    billingAddress: { type: String, trim: true, maxlength: 500 },
     razorpayOrderId: { type: String, required: true, unique: true },
     status: { type: String, enum: ['created', 'paid'], default: 'created' },
     razorpayPaymentId: { type: String },

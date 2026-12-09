@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import mongoose from 'mongoose'
+import { passwordPlugin } from '../utils/password.js'
 
 // e.g. "ALM7K3QX9" — the merchant's public ID. No 0/O/1/I so it's easy to read out and type.
 const ID_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -21,6 +22,53 @@ export const MERCHANT_CATEGORIES = [
   'Travel & Hotels',
   'Other',
 ]
+
+// Indian states and union territories for the shop's State drop-down — same list as the website's indianStates.js
+export const INDIAN_STATES = [
+  'Andhra Pradesh',
+  'Arunachal Pradesh',
+  'Assam',
+  'Bihar',
+  'Chhattisgarh',
+  'Goa',
+  'Gujarat',
+  'Haryana',
+  'Himachal Pradesh',
+  'Jharkhand',
+  'Karnataka',
+  'Kerala',
+  'Madhya Pradesh',
+  'Maharashtra',
+  'Manipur',
+  'Meghalaya',
+  'Mizoram',
+  'Nagaland',
+  'Odisha',
+  'Punjab',
+  'Rajasthan',
+  'Sikkim',
+  'Tamil Nadu',
+  'Telangana',
+  'Tripura',
+  'Uttar Pradesh',
+  'Uttarakhand',
+  'West Bengal',
+  'Andaman and Nicobar Islands',
+  'Chandigarh',
+  'Dadra and Nagar Haveli and Daman and Diu',
+  'Delhi',
+  'Jammu and Kashmir',
+  'Ladakh',
+  'Lakshadweep',
+  'Puducherry',
+]
+
+// One line for invoices and display: "Shop 12, MG Road, Bengaluru, Karnataka - 560001"
+export function formatMerchantAddress({ address, city, state, pincode } = {}) {
+  const line = [address, city, state].map((v) => String(v || '').trim()).filter(Boolean).join(', ')
+  const pin = String(pincode || '').trim()
+  return pin ? (line ? `${line} - ${pin}` : pin) : line
+}
 
 // Food businesses, which may give an FSSAI licence number when applying
 export const FSSAI_CATEGORIES = ['Restaurant & Cafe', 'Grocery & Supermarket']
@@ -45,6 +93,8 @@ const merchantSchema = new mongoose.Schema(
     mobile: { type: String, required: true, unique: true, match: [/^\d{10}$/, 'Mobile must be a 10-digit number'] },
     address: { type: String, trim: true },
     city: { type: String, trim: true },
+    state: { type: String, trim: true, enum: { values: INDIAN_STATES, message: 'Please choose a state from the list' } },
+    pincode: { type: String, trim: true, match: [/^[1-9]\d{5}$/, 'Pincode must be 6 digits'] },
     // Optional Google Business Profile / Maps link
     googleBusinessLink: {
       type: String,
@@ -96,6 +146,9 @@ const merchantSchema = new mongoose.Schema(
 
 // Unique, but skips merchants that don't have one yet so the index can be built before older ones are filled in
 merchantSchema.index({ merchantId: 1 }, { unique: true, partialFilterExpression: { merchantId: { $type: 'string' } } })
+
+// Optional login password (hashed), alongside email OTP login
+merchantSchema.plugin(passwordPlugin)
 
 const Merchant = mongoose.model('Merchant', merchantSchema)
 export default Merchant

@@ -15,7 +15,17 @@ import {
   listSalesPersons,
   updateAdminSettings,
 } from '../controllers/admin.controller.js'
-import { adminLogin, joinMember, loginMember, loginMerchant, sendOtp, verifyOtp } from '../controllers/auth.controller.js'
+import {
+  adminLogin,
+  joinMember,
+  loginMember,
+  loginMerchant,
+  loginMerchantWithPassword,
+  saveMerchantSignupDraft,
+  sendOtp,
+  setMerchantPassword,
+  verifyOtp,
+} from '../controllers/auth.controller.js'
 import {
   getMe,
   getMyPassbook as getMyMemberPassbook,
@@ -76,21 +86,24 @@ router.post('/webhooks/razorpay', razorpayWebhook) // payment.authorized / payme
 
 // ---------- Auth (public) ----------
 router.post('/auth/otp/send', sendOtp) //            { email, purpose: 'join' | 'login' | 'merchant-join' | 'merchant-login' } -> emails a 6-digit OTP
-router.post('/auth/otp/verify', verifyOtp) //        { email, otp, purpose: 'merchant-join' } — checks the code (not used up) at the start of merchant sign-up
+router.post('/auth/otp/verify', verifyOtp) //        { email, otp, purpose: 'merchant-join' } — checks the code (not used up) at the start of merchant sign-up -> { draft, payment } to resume
+router.put('/merchants/signup-draft', saveMerchantSignupDraft) // { email, otp, category?, step?, rechargeAmount?, form } — saves sign-up progress
 router.post('/auth/member/join', joinMember) //      { name, email, mobile, address, pincode, referralCode (member code or Merchant ID), otp }
 router.post('/auth/member/login', loginMember) //    { email, otp }
 router.post('/auth/merchant/login', loginMerchant) // { email, otp } — approved merchants only
+router.post('/auth/merchant/login-password', loginMerchantWithPassword) // { email, password } — approved merchants only
 router.post('/auth/admin/login', adminLogin) //      { username, password }
 
 // ---------- Merchants (public) ----------
 router.get('/merchants/categories', getCategories) // also { signupRechargeOptions } set by the admin
 router.post('/merchants/signup-payment', paySignupFee) // { email, otp, rechargeAmount?, mobile? } -> { checkout } (Razorpay) or { payment } (DUMMY / already paid)
 router.post('/merchants/signup-payment/verify', verifySignupPayment) // { email, razorpay_order_id, razorpay_payment_id, razorpay_signature } -> { payment }
-router.post('/merchants/register', registerMerchant) // { businessName, ..., accountHolderName, ifsc, accountNumber, signupPaymentId, otp }
+router.post('/merchants/register', registerMerchant) // { businessName, ..., accountHolderName, ifsc, accountNumber, password?, signupPaymentId, otp }
 
 // ---------- Merchant (logged-in merchant) ----------
 router.get('/merchants/me', merchantOnly, getMyMerchant)
 router.patch('/merchants/me', merchantOnly, updateMyMerchant) // { discountPercent }
+router.patch('/merchants/me/password', merchantOnly, setMerchantPassword) // { currentPassword?, newPassword }
 router.get('/merchants/me/transactions', merchantOnly, getMyMerchantTransactions)
 router.post('/merchants/me/transactions', merchantOnly, issuePoints) // { email, purchaseAmount, otp? } — new email: 202 { otpRequired } first
 router.get('/merchants/me/wallet/payments', merchantOnly, getMyWalletPayments)

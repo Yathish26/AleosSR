@@ -21,12 +21,21 @@ const walletPaymentSchema = new mongoose.Schema(
     // total paid = rechargeAmount + gst + convenienceFee + onboardingFee + onboardingTax
     amount: { type: Number, required: true, min: 0 },
     points: { type: Number, required: true, min: 0 },
+    // Sign-up only: business name and address typed on the form, for the invoice's Bill To
+    // (recharges use the merchant's saved details instead)
+    billingName: { type: String, trim: true, maxlength: 200 },
+    billingAddress: { type: String, trim: true, maxlength: 500 },
     // Wallet points right after this payment was credited (set once credited)
     walletBalanceAfter: { type: Number, min: 0 },
     mode: { type: String, enum: ['dummy', 'razorpay'], default: 'dummy' },
     reference: { type: String, required: true },
     // Razorpay order this payment paid (mode 'razorpay' only) — one WalletPayment per order
     razorpayOrderId: { type: String, unique: true, sparse: true },
+    // Invoice PDF email: when Gmail accepted it, or why it failed (the latest try)
+    invoiceEmailedAt: { type: Date },
+    invoiceEmailError: { type: String },
+    // Set by whichever server (page or webhook) took on sending the invoice, so it goes out only once
+    invoiceEmailClaimedAt: { type: Date },
   },
   { timestamps: true },
 )

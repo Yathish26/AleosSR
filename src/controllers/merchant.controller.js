@@ -2,11 +2,13 @@ import mongoose from 'mongoose'
 import Member from '../models/Member.js'
 import Merchant, {
   FSSAI_CATEGORIES,
+  formatMerchantAddress,
   generateMerchantId,
   getMasterMerchant,
   MERCHANT_CATEGORIES,
 } from '../models/Merchant.js'
 import DiscountChange from '../models/DiscountChange.js'
+import MerchantSignupDraft from '../models/MerchantSignupDraft.js'
 import Redemption from '../models/Redemption.js'
 import { getSettings, signupRechargeOptionsOf } from '../models/Setting.js'
 import Transaction from '../models/Transaction.js'
@@ -14,7 +16,8 @@ import WalletPayment from '../models/WalletPayment.js'
 import WalletWithdrawal from '../models/WalletWithdrawal.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeHtml, escapeRegex } from '../utils/html.js'
-import { sendMail } from '../utils/mailer.js'
+import { buildInvoicePdf, invoiceNumber } from '../utils/invoice.js'
+import { isEmailConfigured, sendMail } from '../utils/mailer.js'
 import { signToken } from '../utils/token.js'
 import PaymentOrder from '../models/PaymentOrder.js'
 import {
@@ -68,8 +71,22 @@ const priceOf = ({ rechargeAmount, convenienceFee, gst, amount, points }) => ({
   points,
 })
 
+// Sign-up form's business name and address (shop address, city, state, pincode), for the invoice's Bill To.
+// Empty = not given.
+function billingFromForm(body) {
+  const clean = (v, max) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, max)
+  const billingName = clean(body.businessName, 200)
+  const billingAddress = formatMerchantAddress({
+    address: clean(body.address, 300),
+    city: clean(body.city, 100),
+    state: clean(body.state, 60),
+    pincode: clean(body.pincode, 6),
+  })
+  return { ...(billingName && { billingName }), ...(billingAddress && { billingAddress }) }
+}
+
 // Makes a Razorpay order for this price and remembers it. The page opens Razorpay Checkout with what's returned.
-async function startCheckout({ kind, email, merchant, mobile, price }) {
+async function startCheckout({ kind, email, merchant, mobile, price, billing = {} }) {
   const _id = new mongoose.Types.ObjectId()
   let order
   try {
@@ -82,7 +99,7 @@ async function startCheckout({ kind, email, merchant, mobile, price }) {
     console.error(`Razorpay order for ${email} failed: ${err.message}`)
     throw new ApiError(502, `Could not start the payment: ${err.message}`)
   }
-  await PaymentOrder.create({ _id, kind, email, merchant, ...price, razorpayOrderId: order.id })
+  await PaymentOrder.create({ _id, kind, email, merchant, ...price, ...billing, razorpayOrderId: order.id })
   return {
     keyId: razorpayKeyId,
     orderId: order.id,
@@ -147,6 +164,8 @@ async function recordPaidOrder(order) {
       email: order.email,
       merchant: order.merchant, // empty for a sign-up until the registration uses it
       ...priceOf(order),
+      billingName: order.billingName,
+      billingAddress: order.billingAddress,
       walletBalanceAfter: updated?.walletBalance,
       mode: 'razorpay',
       reference: order.razorpayPaymentId,
@@ -168,7 +187,8 @@ export async function settleOrderFromWebhook(orderId, paymentId) {
   if (!order) return 'not an ALEOS wallet order — ignored'
   const { order: settled, claimed } = await settleOrder(order, paymentId)
   if (!claimed) return 'already credited'
-  await recordPaidOrder(settled)
+  const { payment } = await recordPaidOrder(settled)
+  emailInvoice(payment) // nobody waits on the webhook's answer, so send in the background
   return `credited ${settled.points} points (${settled.kind}, ${settled.email})`
 }
 
@@ -177,6 +197,123 @@ async function paymentForOrder(order) {
   const payment = await WalletPayment.findOne({ razorpayOrderId: order.razorpayOrderId })
   if (!payment) throw new ApiError(409, 'This payment is still being processed. Please refresh in a moment.')
   return payment
+}
+
+// A claim to send an invoice older than this is treated as abandoned (that server stopped mid-send)
+const INVOICE_CLAIM_STALE_MS = 2 * 60 * 1000
+// How long the page's request waits for another sender (e.g. the webhook) to finish the email
+const INVOICE_WAIT_MS = 20 * 1000
+
+// Makes sure the payer gets the tax invoice PDF for this payment, exactly once. Whoever calls this first (the page
+// or the webhook) claims the payment and sends; a second caller waits for that result instead of sending again.
+// If no one has sent it yet — e.g. the payment was recorded by a server running older code — this sends it.
+// The result is saved on the payment (invoiceEmailedAt on success, invoiceEmailError on failure) so the page can
+// show what really happened. A failed email never undoes the payment. Never throws.
+// Pass the WalletPayment document; returns it with the latest invoice fields.
+async function emailInvoice(payment) {
+  try {
+    if (payment.invoiceEmailedAt) return payment
+    const claimed = await WalletPayment.findOneAndUpdate(
+      {
+        _id: payment._id,
+        invoiceEmailedAt: { $exists: false },
+        $or: [
+          { invoiceEmailClaimedAt: { $exists: false } },
+          { invoiceEmailClaimedAt: { $lt: new Date(Date.now() - INVOICE_CLAIM_STALE_MS) } },
+        ],
+      },
+      { $set: { invoiceEmailClaimedAt: new Date() } },
+      { returnDocument: 'after' },
+    )
+    if (claimed) return await sendInvoiceNow(claimed)
+
+    // Someone else is sending it (or already did): wait for their result
+    const until = Date.now() + INVOICE_WAIT_MS
+    for (;;) {
+      const latest = await WalletPayment.findById(payment._id)
+      if (!latest || latest.invoiceEmailedAt || latest.invoiceEmailError || Date.now() > until) return latest || payment
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+  } catch (err) {
+    console.error(`Invoice for payment ${payment._id}: ${err.message}`)
+    return payment
+  }
+}
+
+// The invoice's Bill To business: the merchant's saved details once registered (recharges), else what the sign-up
+// form sent with the payment — read from the Razorpay order too, in case another server recorded the payment
+// without copying them. null = only the email is shown.
+async function billToFor(payment) {
+  if (payment.merchant) {
+    const m = await Merchant.findById(payment.merchant).select('businessName address city state pincode')
+    if (m) return { name: m.businessName, address: formatMerchantAddress(m) }
+  }
+  let { billingName, billingAddress } = payment
+  if (!billingName && !billingAddress && payment.razorpayOrderId) {
+    const order = await PaymentOrder.findOne({ razorpayOrderId: payment.razorpayOrderId }).select('billingName billingAddress')
+    ;({ billingName, billingAddress } = order || {})
+  }
+  return billingName || billingAddress ? { name: billingName, address: billingAddress } : null
+}
+
+// Builds the PDF and sends it now, then saves the result. Only called by whoever claimed the payment.
+async function sendInvoiceNow(payment) {
+  const number = invoiceNumber(payment)
+  const rs = (n) => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+  try {
+    if (!isEmailConfigured) throw new Error('email sending is not set up (GMAIL_USER / GMAIL_APP_PASSWORD)')
+    const pdf = await buildInvoicePdf(payment, { billTo: await billToFor(payment) })
+    // ALEOS keeps a copy of every invoice: INVOICE_COPY_TO in .env, else the Gmail account that sends it
+    const copyTo = process.env.INVOICE_COPY_TO?.trim() || process.env.GMAIL_USER?.trim()
+    await sendMail({
+      to: payment.email,
+      bcc: copyTo && copyTo.toLowerCase() !== payment.email.toLowerCase() ? copyTo : undefined,
+      subject: `Your ALEOS invoice ${number} — ${rs(payment.amount)} paid`,
+      text:
+        `Thank you for your payment of ${rs(payment.amount)} (${rs(payment.rechargeAmount)} + ${rs(payment.gst)} GST). ` +
+        `${payment.points.toLocaleString('en-IN')} points are on your account. Payment ref: ${payment.reference}. ` +
+        `Your invoice ${number} is attached.`,
+      html: invoiceEmailHtml(payment, number),
+      attachments: [{ filename: `ALEOS-Invoice-${number}.pdf`, content: pdf, contentType: 'application/pdf' }],
+    })
+    payment.invoiceEmailedAt = new Date()
+    payment.invoiceEmailError = undefined
+    console.log(`Invoice ${number} emailed to ${payment.email}`)
+  } catch (err) {
+    payment.invoiceEmailError = String(err.message || err).slice(0, 300)
+    console.error(`Invoice ${number} for ${payment.email} not emailed: ${payment.invoiceEmailError}`)
+  }
+  try {
+    await WalletPayment.updateOne(
+      { _id: payment._id },
+      payment.invoiceEmailedAt
+        ? { invoiceEmailedAt: payment.invoiceEmailedAt, $unset: { invoiceEmailError: 1 } }
+        : // Failed: let the next try (e.g. paying again with the same email) claim it straight away
+          { invoiceEmailError: payment.invoiceEmailError, $unset: { invoiceEmailClaimedAt: 1 } },
+    )
+  } catch (err) {
+    console.error(`Invoice ${number}: could not save the email result: ${err.message}`)
+  }
+  return payment
+}
+
+// What the page shows about the invoice email: { status: 'emailed' | 'failed' | 'pending', email }
+// 'pending' = another sender (the webhook) is still on it after the wait
+const invoiceStatus = (payment) => ({
+  status: payment.invoiceEmailedAt ? 'emailed' : payment.invoiceEmailError ? 'failed' : 'pending',
+  email: payment.email,
+})
+
+function invoiceEmailHtml(payment, number) {
+  const rs = (n) => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+  return `
+<div style="font-family:Arial,Helvetica,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#0f172a">
+  <div style="font-size:20px;font-weight:800;color:#1d4ed8;margin-bottom:16px">ALEOS</div>
+  <p style="margin:0 0 12px;font-size:15px">Thank you for your payment. Your invoice <strong>${escapeHtml(number)}</strong> is attached.</p>
+  <div style="font-size:28px;font-weight:800;background:#eff6ff;color:#1d4ed8;border-radius:12px;padding:16px;text-align:center">${rs(payment.amount)} paid</div>
+  <p style="margin:16px 0 0;font-size:14px">${rs(payment.rechargeAmount)} + ${rs(payment.gst)} GST · ${payment.points.toLocaleString('en-IN')} points</p>
+  <p style="margin:8px 0 0;font-size:13px;color:#64748b">Payment ref: ${escapeHtml(payment.reference)}</p>
+</div>`
 }
 
 // Puts an order back to unpaid when recording it failed, so verifying again can finish the job
@@ -213,8 +350,9 @@ export async function getCategories(req, res) {
   })
 }
 
-// POST /merchants/signup-payment  { email, otp, rechargeAmount?, mobile? }  — one of the admin's sign-up options
-// (default: the lowest), plus 18% GST.
+// POST /merchants/signup-payment  { email, otp, rechargeAmount?, mobile?, businessName?, address?, city?, state?, pincode? }
+// — one of the admin's sign-up options (default: the lowest), plus 18% GST. Business name / address go on the
+// invoice's Bill To.
 // Razorpay (PAYMENT_MODE=razorpay): answers { checkout } for the page to open Razorpay Checkout, then the page
 // calls /merchants/signup-payment/verify. DUMMY mode: records the payment as paid straight away -> { payment }.
 // Either way, an earlier paid-but-unused sign-up payment for this email is returned as { payment } instead.
@@ -224,26 +362,45 @@ export async function paySignupFee(req, res) {
   if (await Merchant.exists({ email })) throw new ApiError(409, 'A business is already registered with this email')
   await consumeOtp(email, req.body.otp, 'merchant', { keep: true })
 
+  const billing = billingFromForm(req.body)
+
   // Already paid and not yet used — reuse it rather than charge again
   const existing = await WalletPayment.findOne({ kind: 'signup', email, merchant: { $exists: false } })
-  if (existing) return res.json({ success: true, payment: existing })
+  if (existing) {
+    // Fill in the Bill To if it was paid before the form sent it (only matters if the invoice hasn't gone out)
+    if (!existing.invoiceEmailedAt && !existing.billingName && !existing.billingAddress && Object.keys(billing).length) {
+      Object.assign(existing, billing)
+      await WalletPayment.updateOne({ _id: existing._id }, billing)
+    }
+    // Its invoice never went out (or failed): send it now
+    const payment = await emailInvoice(existing)
+    return res.json({ success: true, payment, invoice: invoiceStatus(payment) })
+  }
 
   const signupOptions = signupRechargeOptionsOf(await getSettings())
   const price = priceRecharge(req.body.rechargeAmount ?? signupOptions[0], { signupOptions })
 
   if (isCheckoutConfigured) {
-    const checkout = await startCheckout({ kind: 'signup', email, mobile: String(req.body.mobile || '').trim(), price })
+    const checkout = await startCheckout({
+      kind: 'signup',
+      email,
+      mobile: String(req.body.mobile || '').trim(),
+      price,
+      billing,
+    })
     return res.json({ success: true, checkout })
   }
 
-  const payment = await WalletPayment.create({
+  const created = await WalletPayment.create({
     kind: 'signup',
     email,
     ...price,
+    ...billing,
     mode: 'dummy',
     reference: dummyReference(),
   })
-  res.status(201).json({ success: true, payment })
+  const payment = await emailInvoice(created)
+  res.status(201).json({ success: true, payment, invoice: invoiceStatus(payment) })
 }
 
 // POST /merchants/signup-payment/verify  { email, razorpay_order_id, razorpay_payment_id, razorpay_signature }
@@ -252,10 +409,14 @@ export async function verifySignupPayment(req, res) {
   if (!isCheckoutConfigured) throw new ApiError(400, 'Online payments are not switched on')
   const email = String(req.body.email || '').trim().toLowerCase()
   const { order, claimed } = await confirmCheckout(req.body, { kind: 'signup', email })
-  if (!claimed) return res.json({ success: true, payment: await paymentForOrder(order) })
+  // Confirmed elsewhere first (e.g. the webhook): still make sure its invoice goes out
+  if (!claimed) {
+    const payment = await emailInvoice(await paymentForOrder(order))
+    return res.json({ success: true, payment, invoice: invoiceStatus(payment) })
+  }
 
-  const { payment } = await recordPaidOrder(order)
-  res.status(201).json({ success: true, payment })
+  const payment = await emailInvoice((await recordPaidOrder(order)).payment)
+  res.status(201).json({ success: true, payment, invoice: invoiceStatus(payment) })
 }
 
 // POST /merchants/me/wallet/recharge  { rechargeAmount }  — at least ₹1,000.
@@ -280,7 +441,7 @@ export async function rechargeWallet(req, res) {
   }
 
   const updated = await Merchant.findByIdAndUpdate(merchant._id, { $inc: { walletBalance: price.points } }, { returnDocument: 'after' })
-  const payment = await WalletPayment.create({
+  const created = await WalletPayment.create({
     kind: 'recharge',
     email: merchant.email,
     merchant: merchant._id,
@@ -289,7 +450,8 @@ export async function rechargeWallet(req, res) {
     mode: 'dummy',
     reference: dummyReference(),
   })
-  res.status(201).json({ success: true, payment, walletBalance: updated.walletBalance })
+  const payment = await emailInvoice(created)
+  res.status(201).json({ success: true, payment, walletBalance: updated.walletBalance, invoice: invoiceStatus(payment) })
 }
 
 // POST /merchants/me/wallet/recharge/verify  { razorpay_order_id, razorpay_payment_id, razorpay_signature }
@@ -301,14 +463,16 @@ export async function verifyRecharge(req, res) {
 
   // No approval check here: if the money was taken, the points are always credited
   const { order, claimed } = await confirmCheckout(req.body, { kind: 'recharge', merchant: merchant._id })
+  // Confirmed elsewhere first (e.g. the webhook): still make sure its invoice goes out
   if (!claimed) {
-    const payment = await paymentForOrder(order)
+    const payment = await emailInvoice(await paymentForOrder(order))
     const { walletBalance } = await Merchant.findById(merchant._id).select('walletBalance')
-    return res.json({ success: true, payment, walletBalance })
+    return res.json({ success: true, payment, walletBalance, invoice: invoiceStatus(payment) })
   }
 
-  const { payment, walletBalance } = await recordPaidOrder(order)
-  res.status(201).json({ success: true, payment, walletBalance })
+  const recorded = await recordPaidOrder(order)
+  const payment = await emailInvoice(recorded.payment)
+  res.status(201).json({ success: true, payment, walletBalance: recorded.walletBalance, invoice: invoiceStatus(payment) })
 }
 
 // POST /merchants/me/wallet/withdraw  { points } — cash points out to the merchant's bank (DUMMY payout for now)
@@ -402,12 +566,17 @@ export async function getMyWalletPayments(req, res) {
 }
 
 // POST /merchants/register
-//   { businessName, ownerName, category, email, mobile, address, city, googleBusinessLink?,
+//   { businessName, ownerName, category, email, mobile, address, city, state, pincode, googleBusinessLink?,
 //     tradeLicense?, fssaiNumber?, aadhaarNumber?, panNumber?, bankName, accountHolderName, ifsc, accountNumber,
-//     signupPaymentId, otp }
+//     password?, signupPaymentId, otp }
 export async function registerMerchant(req, res) {
   const { businessName, ownerName, category, mobile, address, city, tradeLicense, bankName, accountHolderName } =
     req.body
+  // Required for new sign-ups (the invoice and GST need them); the model keeps them optional for older merchants
+  const state = String(req.body.state || '').trim()
+  const pincode = String(req.body.pincode || '').trim()
+  if (!state) throw new ApiError(400, 'Please choose your state')
+  if (!/^[1-9]\d{5}$/.test(pincode)) throw new ApiError(400, 'Please enter a valid 6-digit pincode')
   const email = String(req.body.email || '').trim().toLowerCase()
   const ifsc = String(req.body.ifsc || '').trim().toUpperCase()
   const accountNumber = String(req.body.accountNumber || '').trim()
@@ -437,6 +606,8 @@ export async function registerMerchant(req, res) {
     mobile,
     address,
     city,
+    state,
+    pincode,
     googleBusinessLink,
     tradeLicense: String(tradeLicense || '').trim() || undefined, // optional
     fssaiNumber,
@@ -450,6 +621,8 @@ export async function registerMerchant(req, res) {
     walletBalance: payment.points,
     signupPayment: payment._id,
   })
+  // Login password: optional until the sign-up page sends one (step 2); checked before the OTP is used up
+  if (req.body.password) await merchant.setPassword(req.body.password)
   await merchant.validate()
   await consumeOtp(email, req.body.otp, 'merchant')
   // Retry with a fresh ID on the (very unlikely) chance the random one is already taken
@@ -465,6 +638,8 @@ export async function registerMerchant(req, res) {
   payment.merchant = merchant._id
   payment.walletBalanceAfter = payment.points
   await payment.save()
+  // Sign-up finished: the saved progress isn't needed any more
+  await MerchantSignupDraft.deleteOne({ email }).catch((err) => console.error(`Sign-up draft for ${email}: ${err.message}`))
   res.status(201).json({
     success: true,
     message: 'Application received. Our team will review it and contact you.',
@@ -978,6 +1153,8 @@ export async function listMerchants(req, res) {
       { businessName: contains },
       { ownerName: contains },
       { city: contains },
+      { state: contains },
+      { pincode: contains },
       { email: contains },
       { merchantId: contains },
       ...(/^\d+$/.test(search) ? [{ mobile: { $regex: escapeRegex(search) } }] : []),

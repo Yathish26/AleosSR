@@ -1,7 +1,9 @@
 import crypto from 'node:crypto'
 import Member from '../models/Member.js'
 import Merchant, { MASTER_MERCHANT_ID } from '../models/Merchant.js'
+import MerchantSignupDraft, { DRAFT_FIELDS } from '../models/MerchantSignupDraft.js'
 import Otp from '../models/Otp.js'
+import WalletPayment from '../models/WalletPayment.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeHtml } from '../utils/html.js'
 import { isEmailConfigured, sendMail } from '../utils/mailer.js'
@@ -56,10 +58,26 @@ function otpEmailHtml(code, expiryMinutes, intro) {
 </div>`
 }
 
+// No merchant account for this email: if they started signing up (verified the email, or even paid) but never
+// pressed Submit, say so and point them back to the sign-up instead of "no account found"
+async function throwNoMerchant(email) {
+  const started =
+    (await MerchantSignupDraft.exists({ email })) ||
+    (await WalletPayment.exists({ kind: 'signup', email, merchant: { $exists: false } }))
+  if (started) {
+    throw new ApiError(
+      409,
+      'Your merchant sign-up isn’t finished yet. Continue it with this email and press Submit to send your application.',
+      'SIGNUP_INCOMPLETE',
+    )
+  }
+  throw new ApiError(404, 'No merchant found with this email. Please apply first.')
+}
+
 // Merchants can only log in once an admin has approved them
 async function findApprovedMerchant(email) {
   const merchant = await Merchant.findOne({ email })
-  if (!merchant) throw new ApiError(404, 'No merchant found with this email. Please apply first.')
+  if (!merchant) await throwNoMerchant(email)
   if (merchant.status === 'pending') throw new ApiError(403, 'Your application is still waiting for approval.')
   if (merchant.status === 'rejected') throw new ApiError(403, 'Your merchant application was not approved.')
   return merchant
@@ -87,13 +105,60 @@ export async function sendOtp(req, res) {
 // POST /auth/otp/verify  { email, otp, purpose: 'merchant-join' }
 // The merchant sign-up checks the email first, before the rest of the form. The code is not used up (the later
 // steps send it again) and stays valid for MERCHANT_JOIN_SESSION_MINUTES.
+// -> { draft, payment } when this email started signing up before: the saved form and step, and a sign-up
+// payment that was made but not used yet, so the page can carry on where they left off (both null otherwise).
 export async function verifyOtp(req, res) {
   const email = normalizeEmail(req.body.email)
   if (req.body.purpose !== 'merchant-join') throw new ApiError(400, 'Unsupported OTP purpose')
   if (await Merchant.exists({ email })) throw new ApiError(409, 'A business is already registered with this email')
 
   await consumeOtp(email, req.body.otp, 'merchant', { keep: true, extendMinutes: MERCHANT_JOIN_SESSION_MINUTES })
-  res.json({ success: true, message: 'Email verified' })
+  const [draft, payment] = await Promise.all([
+    MerchantSignupDraft.findOne({ email }),
+    WalletPayment.findOne({ kind: 'signup', email, merchant: { $exists: false } }),
+  ])
+  res.json({
+    success: true,
+    message: draft || payment ? 'Email verified — welcome back, your sign-up is where you left it' : 'Email verified',
+    draft: draft && { category: draft.category, step: draft.step, rechargeAmount: draft.rechargeAmount, form: draft.form },
+    payment: payment && {
+      ...payment.toJSON(),
+      invoice: {
+        status: payment.invoiceEmailedAt ? 'emailed' : payment.invoiceEmailError ? 'failed' : 'pending',
+        email: payment.email,
+      },
+    },
+  })
+}
+
+// PUT /merchants/signup-draft  { email, otp, category?, step?, rechargeAmount?, form: { businessName, ... } }
+// Saves the sign-up form as it is now. Needs the verified sign-up code, which this also keeps alive, so a
+// merchant filling in the form slowly isn't sent back to verify again.
+export async function saveMerchantSignupDraft(req, res) {
+  const email = normalizeEmail(req.body.email)
+  if (await Merchant.exists({ email })) throw new ApiError(409, 'A business is already registered with this email')
+  await consumeOtp(email, req.body.otp, 'merchant', { keep: true, extendMinutes: MERCHANT_JOIN_SESSION_MINUTES })
+
+  const input = req.body.form && typeof req.body.form === 'object' ? req.body.form : {}
+  const form = {}
+  for (const key of DRAFT_FIELDS) {
+    if (typeof input[key] === 'string') form[key] = input[key].slice(0, 300)
+  }
+  const step = Number(req.body.step)
+  const rechargeAmount = Number(req.body.rechargeAmount)
+  await MerchantSignupDraft.findOneAndUpdate(
+    { email },
+    {
+      $set: {
+        form,
+        ...(typeof req.body.category === 'string' && { category: req.body.category.slice(0, 100) }),
+        ...(Number.isInteger(step) && step >= 0 && step <= 20 && { step }),
+        ...(Number.isFinite(rechargeAmount) && rechargeAmount > 0 && { rechargeAmount }),
+      },
+    },
+    { upsert: true },
+  )
+  res.json({ success: true })
 }
 
 // Creates a fresh 6-digit code for this email + account and emails it. Returns { message, otp? } —
@@ -153,6 +218,40 @@ export async function joinMember(req, res) {
 
   const member = await Member.create({ name, email, mobile, address, pincode, referredBy: referralCode })
   res.status(201).json({ success: true, token: signToken(member._id, 'member'), member })
+}
+
+// POST /auth/merchant/login-password  { email, password } — approved merchants only
+export async function loginMerchantWithPassword(req, res) {
+  const email = normalizeEmail(req.body.email)
+  const merchant = await Merchant.findOne({ email }).select('+passwordHash +failedLogins +loginLockedUntil')
+  if (!merchant) await throwNoMerchant(email)
+  if (!merchant.hasPassword) {
+    throw new ApiError(400, 'No password is set for this account yet. Log in with an email OTP, then set one.')
+  }
+  await merchant.verifyPassword(req.body.password)
+  // Same approval rules as the OTP login, checked only after the password is right
+  await findApprovedMerchant(email)
+  res.json({ success: true, token: signToken(merchant._id, 'merchant'), merchant })
+}
+
+// PATCH /merchants/me/password  { currentPassword?, newPassword }
+// Sets a password for the logged-in merchant. Changing an existing one needs the current password; setting the
+// first one doesn't (merchants who signed up before passwords existed log in with an email OTP).
+export async function setMerchantPassword(req, res) {
+  const merchant = await Merchant.findById(req.user.id).select('+passwordHash +failedLogins +loginLockedUntil')
+  if (!merchant) throw new ApiError(404, 'Merchant not found')
+  if (merchant.hasPassword) {
+    if (!req.body.currentPassword) throw new ApiError(400, 'Please enter your current password')
+    try {
+      await merchant.verifyPassword(req.body.currentPassword)
+    } catch (err) {
+      if (err.statusCode === 401) throw new ApiError(400, 'Current password is incorrect')
+      throw err
+    }
+  }
+  await merchant.setPassword(req.body.newPassword)
+  await merchant.save({ validateModifiedOnly: true })
+  res.json({ success: true, message: 'Password saved', merchant })
 }
 
 // POST /auth/member/login  { email, otp }
