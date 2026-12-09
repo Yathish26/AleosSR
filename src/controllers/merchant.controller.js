@@ -1222,11 +1222,8 @@ async function buildPassbook(merchant, limit = 200) {
       id: `bill-${t._id}`,
       date: t.date,
       type: 'Points given',
-      details:
-        `${memberName(t.member)} · ₹${t.purchaseAmount.toLocaleString('en-IN')} bill` +
-        (t.totalPoints != null
-          ? ` · member ${t.pointsEarned}${t.referrerPoints ? `, referrer ${t.referrerPoints}` : ''}, ALEOS ${t.masterPoints ?? 0}`
-          : ''),
+      // How the bill's points were shared (member / referrer / ALEOS) isn't shown to the merchant
+      details: `${memberName(t.member)} · ₹${t.purchaseAmount.toLocaleString('en-IN')} bill`,
       debit: t.walletDebit,
     })),
     ...withdrawals.map((w) => ({
@@ -1403,7 +1400,7 @@ export async function getMerchantProfile(req, res) {
   if (!merchant) throw new ApiError(404, 'Merchant not found')
 
   const byMerchant = { merchant: merchant._id }
-  const [transactions, txTotals, redemptions, redeemTotals, withdrawals, withdrawTotals, payments, referrals] =
+  const [transactions, txTotals, redemptions, redeemTotals, withdrawals, withdrawTotals, payments, referrals, discountChanges] =
     await Promise.all([
       Transaction.find(byMerchant).populate('member', 'name email').sort({ date: -1 }).limit(20),
       Transaction.aggregate([
@@ -1426,6 +1423,8 @@ export async function getMerchantProfile(req, res) {
       ]),
       WalletPayment.find(byMerchant).sort({ createdAt: -1 }),
       merchant.merchantId ? Member.countDocuments({ referredBy: merchant.merchantId }) : 0,
+      // Every change of the discount %, newest first, with when it happened and the fee taken
+      DiscountChange.find(byMerchant).sort({ createdAt: -1 }).limit(500),
     ])
 
   res.json({
@@ -1449,6 +1448,7 @@ export async function getMerchantProfile(req, res) {
     redemptions,
     withdrawals,
     payments,
+    discountChanges,
     // Same passbook the merchant sees on their own dashboard
     passbook: await buildPassbook(merchant),
   })
