@@ -146,7 +146,7 @@ export async function getAdminSettings(req, res) {
   res.json({ success: true, settings: settingsJson(await getSettings()) })
 }
 
-// PATCH /admin/settings  { withdrawalFeePercent?, claimMinPoints?, claimDailyLimit?, signupRechargeOptions?: [1000, 2000, 3000] }
+// PATCH /admin/settings  { withdrawalFeePercent?, withdrawalGstEnabled?, withdrawalGstPercent?, claimMinPoints?, claimDailyLimit?, signupRechargeOptions?: [1000, 2000, 3000] }
 export async function updateAdminSettings(req, res) {
   const settings = await getSettings()
   if (req.body.withdrawalFeePercent !== undefined) {
@@ -155,6 +155,18 @@ export async function updateAdminSettings(req, res) {
       throw new ApiError(400, 'Withdrawal fee must be between 0% and 100%')
     }
     settings.withdrawalFeePercent = Math.round(percent * 100) / 100
+  }
+  // GST on the withdrawal fee: switched on/off, and its %
+  if (req.body.withdrawalGstEnabled !== undefined) {
+    if (typeof req.body.withdrawalGstEnabled !== 'boolean') throw new ApiError(400, 'GST on/off must be true or false')
+    settings.withdrawalGstEnabled = req.body.withdrawalGstEnabled
+  }
+  if (req.body.withdrawalGstPercent !== undefined) {
+    const percent = Number(req.body.withdrawalGstPercent)
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+      throw new ApiError(400, 'GST must be between 0% and 100%')
+    }
+    settings.withdrawalGstPercent = Math.round(percent * 100) / 100
   }
   // Reimbursement claim limits: whole points; the minimum per claim can't be more than the daily limit
   for (const [key, label] of [

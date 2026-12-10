@@ -14,7 +14,10 @@ const walletWithdrawalSchema = new mongoose.Schema(
     // Admin-set withdrawal fee at the time: fee = points × feePercent, amount = points − fee
     feePercent: { type: Number, default: 0, min: 0 },
     fee: { type: Number, default: 0, min: 0 },
-    amount: { type: Number, required: true, min: 0 }, // ₹ to send to the bank
+    // GST on the fee at the time (0 when the admin had it off): gst = fee × gstPercent
+    gstPercent: { type: Number, default: 0, min: 0 },
+    gst: { type: Number, default: 0, min: 0 },
+    amount: { type: Number, required: true, min: 0 }, // ₹ to send to the bank = points − fee − gst
     // Where to send it, copied at the time so later bank changes don't rewrite history
     bankName: { type: String },
     ifsc: { type: String },

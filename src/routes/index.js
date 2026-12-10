@@ -60,6 +60,7 @@ import {
   verifySignupPayment,
   withdrawPoints,
 } from '../controllers/merchant.controller.js'
+import { getLegalPage, saveLegalPage } from '../controllers/legal.controller.js'
 import { approvePayout, listPayouts, rejectPayout } from '../controllers/payout.controller.js'
 import { createTransaction, deleteTransaction, listTransactions } from '../controllers/transaction.controller.js'
 import { razorpayWebhook } from '../controllers/webhook.controller.js'
@@ -98,6 +99,9 @@ router.post('/auth/merchant/login-password', loginMerchantWithPassword) // { ema
 router.post('/auth/merchant/reset-password', resetMerchantPassword) // { email, otp, newPassword } — code from /auth/otp/send purpose 'merchant-reset'
 router.post('/auth/admin/login', adminLogin) //      { username, password }
 
+// ---------- Legal pages (public) ----------
+router.get('/legal/:key', getLegalPage) // key: member-terms | merchant-terms | privacy -> { page } (null = never saved)
+
 // ---------- Merchants (public) ----------
 router.get('/merchants/categories', getCategories) // also { signupRechargeOptions } set by the admin
 router.post('/merchants/signup-payment', paySignupFee) // { email, otp, rechargeAmount?, mobile? } -> { checkout } (Razorpay) or { payment } (DUMMY / already paid)
@@ -133,6 +137,7 @@ router.get('/members/me/referrals', memberOnly, getMyReferrals)
 router.get('/admin/stats', adminOnly, getStats)
 router.get('/admin/settings', adminOnly, getAdminSettings)
 router.patch('/admin/settings', adminOnly, updateAdminSettings) // { withdrawalFeePercent?, signupRechargeOptions? }
+router.put('/admin/legal/:key', adminOnly, saveLegalPage) // { title, effectiveDate?, appliesTo?, body } — edit Member/Merchant Terms or Privacy Policy
 router.get('/admin/members', adminOnly, listMembers) // ?search=&page=&limit=
 router.get('/admin/members/:id', adminOnly, getMember) // details, totals, referrer and referrals for the profile page
 router.get('/admin/members/:id/passbook', adminOnly, getMemberPassbook) // ?page=1&limit=20 — the member's points ledger

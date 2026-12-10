@@ -146,6 +146,7 @@ function payoutTable(payout) {
   const rows = [
     ['Points claimed', pts(payout.points)],
     [`Deduction (${payout.feePercent ?? 0}%)`, `− ${rupees(payout.fee)}`],
+    ...(payout.gst ? [[`GST (${payout.gstPercent}% on deduction)`, `− ${rupees(payout.gst)}`]] : []),
     ['Amount to bank', `<strong>${rupees(payout.amount)}</strong>`],
     ['Bank account', `${escapeHtml(payout.bankName || 'Bank')} ··${escapeHtml(payout.accountLast4 || '')}`],
     ...(payout.reference ? [['Transfer reference', escapeHtml(payout.reference)]] : []),
@@ -165,6 +166,7 @@ function payoutText(payout) {
   return [
     `Points claimed: ${pts(payout.points)}`,
     `Deduction (${payout.feePercent ?? 0}%): ${rupees(payout.fee)}`,
+    ...(payout.gst ? [`GST (${payout.gstPercent}% on deduction): ${rupees(payout.gst)}`] : []),
     `Amount to bank: ${rupees(payout.amount)}`,
     `Bank account: ${payout.bankName || 'Bank'} ··${payout.accountLast4 || ''}`,
     ...(payout.reference ? [`Transfer reference: ${payout.reference}`] : []),

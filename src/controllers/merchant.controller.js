@@ -15,6 +15,7 @@ import Redemption from '../models/Redemption.js'
 import {
   getSettings,
   signupRechargeOptionsOf,
+  withdrawalGstPercentOf,
   DEFAULT_CLAIM_MIN_POINTS,
   DEFAULT_CLAIM_DAILY_LIMIT,
 } from '../models/Setting.js'
@@ -646,10 +647,13 @@ export async function withdrawPoints(req, res) {
     throw new ApiError(400, `Not enough points: you have ${availablePoints(merchant).toLocaleString('en-IN')} pts available`)
   }
 
-  // Admin-set fee %, kept to the paisa: 5% of 1,000 points → ₹50 fee, ₹950 to the bank
+  // Admin-set fee %, plus GST on that fee if switched on, kept to the paisa:
+  // 10,000 points at 5% fee and 18% GST → ₹500 fee + ₹90 GST, ₹9,410 to the bank
   const { withdrawalFeePercent: feePercent = 0 } = settings
+  const gstPercent = withdrawalGstPercentOf(settings)
   const gross = points * RUPEES_PER_POINT_WITHDRAWN
   const fee = Math.round(gross * feePercent) / 100
+  const gst = Math.round(fee * gstPercent) / 100
 
   let withdrawal
   try {
@@ -658,7 +662,9 @@ export async function withdrawPoints(req, res) {
       points,
       feePercent,
       fee,
-      amount: Math.round((gross - fee) * 100) / 100,
+      gstPercent,
+      gst,
+      amount: Math.round((gross - fee - gst) * 100) / 100,
       bankName: merchant.bankName,
       ifsc: merchant.ifsc,
       accountLast4: merchant.accountNumber.slice(-4),
@@ -683,6 +689,7 @@ export async function withdrawPoints(req, res) {
     minClaim: minPoints,
     dailyLimit,
     feePercent,
+    gstPercent,
   })
 }
 
@@ -703,6 +710,7 @@ export async function getMyWithdrawals(req, res) {
     minClaim: claimLimitsOf(settings).minPoints,
     dailyLimit: claimLimitsOf(settings).dailyLimit,
     feePercent: settings.withdrawalFeePercent ?? 0,
+    gstPercent: withdrawalGstPercentOf(settings), // GST on the fee; 0 when switched off
   })
 }
 
@@ -1270,7 +1278,7 @@ async function buildPassbook(merchant, limit = 200) {
       id: `out-${w._id}`,
       date: w.paidAt || w.createdAt, // when it was settled and the points left
       type: 'Withdrawal',
-      details: `₹${w.amount.toLocaleString('en-IN')} to ${w.bankName || 'bank'} ··${w.accountLast4}${w.fee ? ` (fee ₹${w.fee})` : ''}`,
+      details: `₹${w.amount.toLocaleString('en-IN')} to ${w.bankName || 'bank'} ··${w.accountLast4}${w.fee ? ` (fee ₹${w.fee}${w.gst ? ` + GST ₹${w.gst}` : ''})` : ''}`,
       reference: w.reference,
       debit: w.points,
     })),
@@ -1459,7 +1467,7 @@ export async function getMerchantProfile(req, res) {
       WalletWithdrawal.find(byMerchant).sort({ createdAt: -1 }).limit(200),
       WalletWithdrawal.aggregate([
         { $match: { ...byMerchant, status: 'paid' } }, // settled payouts only
-        { $group: { _id: null, count: { $sum: 1 }, points: { $sum: '$points' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' } } },
+        { $group: { _id: null, count: { $sum: 1 }, points: { $sum: '$points' }, amount: { $sum: '$amount' }, fees: { $sum: '$fee' }, gst: { $sum: '$gst' } } },
       ]),
       WalletPayment.find(byMerchant).sort({ createdAt: -1 }),
       merchant.merchantId ? Member.countDocuments({ referredBy: merchant.merchantId }) : 0,
@@ -1479,6 +1487,7 @@ export async function getMerchantProfile(req, res) {
       pointsWithdrawn: withdrawTotals[0]?.points ?? 0,
       amountWithdrawn: withdrawTotals[0]?.amount ?? 0,
       withdrawalFees: withdrawTotals[0]?.fees ?? 0,
+      withdrawalGst: withdrawTotals[0]?.gst ?? 0,
       amountRecharged: payments.reduce((sum, p) => sum + p.rechargeAmount, 0),
       rechargeFees: payments.reduce((sum, p) => sum + (p.convenienceFee || 0), 0),
       rechargeGst: payments.reduce((sum, p) => sum + (p.gst || 0), 0),
