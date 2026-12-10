@@ -32,10 +32,24 @@ if (transporter) {
   console.log('Email: GMAIL_USER / GMAIL_APP_PASSWORD not set — emails will only be logged')
 }
 
-// Where members log in, for links in emails — the first CLIENT_ORIGIN entry, if set
+// The public website, used for every link in emails.
+// SITE_URL in .env wins; in development the local site (first CLIENT_ORIGIN entry) is used;
+// otherwise it's always the live site — never localhost.
+const PRODUCTION_SITE_URL = 'https://www.aleos.co.in'
+
+export function siteUrl() {
+  const configured = process.env.SITE_URL?.trim()
+  if (configured) return configured.replace(/\/$/, '')
+  if (process.env.NODE_ENV === 'development') {
+    const origin = process.env.CLIENT_ORIGIN?.split(',')[0]?.trim()
+    if (origin && origin !== '*') return origin.replace(/\/$/, '')
+  }
+  return PRODUCTION_SITE_URL
+}
+
+// Where members log in, for links in emails
 export function memberLoginLink() {
-  const origin = process.env.CLIENT_ORIGIN?.split(',')[0]?.trim()
-  return origin && origin !== '*' ? `${origin.replace(/\/$/, '')}/login` : null
+  return `${siteUrl()}/login`
 }
 
 // attachments: nodemailer's format, e.g. [{ filename: 'invoice.pdf', content: buffer }]
