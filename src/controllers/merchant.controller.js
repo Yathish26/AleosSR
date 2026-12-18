@@ -24,6 +24,7 @@ import WalletPayment from '../models/WalletPayment.js'
 import WalletWithdrawal from '../models/WalletWithdrawal.js'
 import ApiError from '../utils/ApiError.js'
 import { escapeHtml, escapeRegex } from '../utils/html.js'
+import { sendWhatsappPointsCredited } from '../utils/whatsapp.js'
 import {
   buildInvoicePdf,
   invoiceLogo,
@@ -930,10 +931,12 @@ export async function getMyMerchantTransactions(req, res) {
   res.json({ success: true, count: transactions.length, transactions })
 }
 
-// POST /merchants/me/transactions  { email, purchaseAmount, otp? } — points are worked out on the server
+// POST /merchants/me/transactions  { mobile, purchaseAmount, email? } — points are worked out on the server
 // (bill × the merchant's discount %) and taken from the merchant's wallet points.
-// Email not registered yet: the first call (no otp) emails the customer a code and answers 202 { otpRequired };
-// the merchant sends it again with the code, which creates the member (email only) and adds the points.
+// The customer is found by mobile number. A number no member has yet answers 202 { emailRequired } — the
+// merchant sends it again with the customer's email, which creates the member (email + mobile, no code needed:
+// the merchant is adding them in person) and adds the points.
+// { email, purchaseAmount } without a mobile still works the old way, by email.
 // Either way the customer gets a "points added" email.
 export async function issuePoints(req, res) {
   const merchant = await Merchant.findById(req.user.id)
@@ -941,8 +944,13 @@ export async function issuePoints(req, res) {
   // The login token outlives an admin moving the merchant back to pending/rejected
   if (merchant.status !== 'approved') throw new ApiError(403, 'Your merchant account is not approved')
 
-  const email = String(req.body.email || '').trim().toLowerCase()
-  if (!/^\S+@\S+\.\S+$/.test(email)) throw new ApiError(400, 'Please enter a valid email address')
+  const byMobile = req.body.mobile !== undefined
+  const mobile = byMobile ? String(req.body.mobile).trim() : undefined
+  if (byMobile && !/^\d{10}$/.test(mobile)) throw new ApiError(400, 'Please enter a valid 10-digit mobile number')
+  const rawEmail = String(req.body.email || '').trim().toLowerCase()
+  if ((!byMobile || rawEmail) && !/^\S+@\S+\.\S+$/.test(rawEmail)) {
+    throw new ApiError(400, 'Please enter a valid email address')
+  }
   const amount = Number(req.body.purchaseAmount)
   if (!Number.isFinite(amount) || amount <= 0) throw new ApiError(400, 'Purchase amount must be more than 0')
 
@@ -959,26 +967,47 @@ export async function issuePoints(req, res) {
     )
   if (availablePoints(merchant) < points) throw notEnoughToGive(merchant)
 
-  let member = await Member.findOne({ email })
-  const isNewMember = !member
+  let member = byMobile ? await Member.findOne({ mobile }) : await Member.findOne({ email: rawEmail })
+  let isNewMember = false
   if (!member) {
-    if (!req.body.otp) {
-      const sent = await issueOtp(email, 'reward', {
-        intro: `${merchant.businessName} wants to add ${points} ALEOS reward points for you. To confirm your email, give this code to the shop:`,
+    if (!rawEmail) {
+      // New number — the merchant needs to add the customer's email too (the account and its login use it)
+      return res.status(202).json({
+        success: true,
+        emailRequired: true,
+        message: 'New customer — enter their email to create their ALEOS account',
       })
-      return res.status(202).json({ success: true, otpRequired: true, ...sent })
     }
-    await consumeOtp(email, req.body.otp, 'reward')
-    try {
-      // The merchant brought this member in, so it counts as the merchant's referral
-      member = await Member.create({ email, createdByMerchant: merchant._id, referredBy: merchant.merchantId })
-    } catch (err) {
-      // Joined at the same moment some other way — just use that account
-      if (err.code !== 11000) throw err
-      member = await Member.findOne({ email })
-      if (!member) throw err
+    const sameEmail = byMobile && (await Member.findOne({ email: rawEmail }))
+    if (sameEmail) {
+      // Already a member by email: link this number to them, unless they registered a different one
+      if (sameEmail.mobile && sameEmail.mobile !== mobile) {
+        throw new ApiError(
+          409,
+          `This email is already registered with another mobile number (+91 ******${sameEmail.mobile.slice(-4)})`,
+        )
+      }
+      sameEmail.mobile = mobile
+      member = await sameEmail.save()
+    } else {
+      try {
+        // The merchant brought this member in, so it counts as the merchant's referral
+        member = await Member.create({
+          email: rawEmail,
+          ...(byMobile && { mobile }),
+          createdByMerchant: merchant._id,
+          referredBy: merchant.merchantId,
+        })
+        isNewMember = true
+      } catch (err) {
+        // Joined at the same moment some other way — just use that account
+        if (err.code !== 11000) throw err
+        member = await Member.findOne(byMobile ? { mobile } : { email: rawEmail })
+        if (!member) throw err
+      }
     }
   }
+  const email = member.email
 
   // Take the points only if they're available (not held), in one step, so two quick submits can't overspend
   const updated = await Merchant.findOneAndUpdate(
@@ -1041,6 +1070,19 @@ export async function issuePoints(req, res) {
     })
   } catch (err) {
     console.error(`Points email to ${email} failed: ${err.message}`)
+  }
+  // And on WhatsApp (points_credited template) when we have their number — also only logged if it fails
+  if (credited.mobile) {
+    try {
+      await sendWhatsappPointsCredited(credited.mobile, {
+        shop: merchant.businessName,
+        amount,
+        points: split.member,
+        balance: credited.totalPoints,
+      })
+    } catch (err) {
+      console.error(`Points WhatsApp to ${credited.mobile} failed: ${err.message}`)
+    }
   }
 
   await transaction.populate([
@@ -1117,15 +1159,27 @@ function normalizeCustomerEmail(value) {
   return email
 }
 
-// GET /merchants/me/customers?email= — a member's name and points, so the merchant can redeem them
+// GET /merchants/me/customers?mobile= (or ?email=) — a member's name and points, so the merchant can redeem them.
+// The answer carries the member's email, which the redeem call then uses.
 export async function lookupCustomer(req, res) {
   await findApprovedMerchantById(req.user.id)
-  const email = normalizeCustomerEmail(req.query.email)
-  let member = await Member.findOne({ email }).select('name email totalPoints')
-  if (!member) throw new ApiError(404, 'No ALEOS member found with this email')
+  const fields = 'name email mobile totalPoints'
+  let member
+  if (req.query.mobile !== undefined) {
+    const mobile = String(req.query.mobile).trim()
+    if (!/^\d{10}$/.test(mobile)) throw new ApiError(400, 'Please enter a valid 10-digit mobile number')
+    member = await Member.findOne({ mobile }).select(fields)
+    if (!member) throw new ApiError(404, 'No ALEOS member found with this mobile number')
+  } else {
+    member = await Member.findOne({ email: normalizeCustomerEmail(req.query.email) }).select(fields)
+    if (!member) throw new ApiError(404, 'No ALEOS member found with this email')
+  }
   // Points past their 60 days don't count
-  if (await expirePoints(member._id)) member = await Member.findById(member._id).select('name email totalPoints')
-  res.json({ success: true, customer: { name: member.name, email: member.email, totalPoints: member.totalPoints } })
+  if (await expirePoints(member._id)) member = await Member.findById(member._id).select(fields)
+  res.json({
+    success: true,
+    customer: { name: member.name, email: member.email, mobile: member.mobile, totalPoints: member.totalPoints },
+  })
 }
 
 // POST /merchants/me/redemptions  { email, points, otp? }
@@ -1148,6 +1202,8 @@ export async function redeemPoints(req, res) {
   if (!req.body.otp) {
     const sent = await issueOtp(email, 'redeem', {
       intro: `${merchant.businessName} wants to use ${points} of your ALEOS points. If you agree, give this code to the shop:`,
+      // Same code on WhatsApp too (auth_otp template), when the member has a mobile number
+      whatsappTo: member.mobile,
     })
     return res.status(202).json({ success: true, otpRequired: true, ...sent })
   }

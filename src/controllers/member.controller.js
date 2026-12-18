@@ -24,8 +24,9 @@ export async function getMe(req, res) {
   res.json({ success: true, member, pointsExpiry: await pointsExpirySummary(member) })
 }
 
-// PATCH /members/me  { name }
-// The name can only be set once — for members a merchant added by email, who start without one
+// PATCH /members/me  { name?, mobile?, address?, pincode? }
+// The name can only be set once — for members a merchant added by email, who start without one.
+// Mobile, address and pincode can be changed any time. Email is the login and stays fixed.
 export async function updateMe(req, res) {
   const member = await getCurrentMember(req)
   if (req.body.name !== undefined) {
@@ -33,6 +34,25 @@ export async function updateMe(req, res) {
     const name = String(req.body.name).trim()
     if (!name) throw new ApiError(400, 'Name is required')
     member.name = name
+  }
+  // Contact details the member can change any time from "Edit Profile"
+  if (req.body.mobile !== undefined) {
+    const mobile = String(req.body.mobile).trim()
+    if (!/^\d{10}$/.test(mobile)) throw new ApiError(400, 'Please enter a valid 10-digit mobile number')
+    if (mobile !== member.mobile && (await Member.exists({ mobile, _id: { $ne: member._id } }))) {
+      throw new ApiError(409, 'This mobile number is already registered')
+    }
+    member.mobile = mobile
+  }
+  if (req.body.address !== undefined) {
+    const address = String(req.body.address).trim()
+    if (!address) throw new ApiError(400, 'Address is required')
+    member.address = address
+  }
+  if (req.body.pincode !== undefined) {
+    const pincode = String(req.body.pincode).trim()
+    if (!/^\d{6}$/.test(pincode)) throw new ApiError(400, 'Please enter a valid 6-digit pincode')
+    member.pincode = pincode
   }
   await member.save()
   res.json({ success: true, member })

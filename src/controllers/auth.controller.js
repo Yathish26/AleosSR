@@ -9,6 +9,7 @@ import ApiError from '../utils/ApiError.js'
 import { escapeHtml } from '../utils/html.js'
 import { isEmailConfigured, sendMail } from '../utils/mailer.js'
 import { signToken } from '../utils/token.js'
+import { isWhatsappConfigured, sendWhatsappOtp } from '../utils/whatsapp.js'
 
 const EMAIL_RE = /^\S+@\S+\.\S+$/
 const MOBILE_RE = /^\d{10}$/
@@ -93,8 +94,24 @@ async function findApprovedMerchant(email) {
   return merchant
 }
 
+// The member registered with this 10-digit mobile number (for "log in with mobile")
+async function findMemberByMobile(rawMobile) {
+  const mobile = String(rawMobile || '').trim()
+  if (!MOBILE_RE.test(mobile)) throw new ApiError(400, 'Please enter a valid 10-digit mobile number')
+  const member = await Member.findOne({ mobile })
+  if (!member) throw new ApiError(404, 'No member found with this mobile number. Please join first.')
+  return member
+}
+
 // POST /auth/otp/send  { email, purpose: 'join' | 'login' | 'merchant-join' | 'merchant-login' }
+//                  or  { mobile, purpose: 'login' } — member login code sent on WhatsApp instead of email
 export async function sendOtp(req, res) {
+  if (req.body.mobile !== undefined && !req.body.email) {
+    if (req.body.purpose !== 'login') throw new ApiError(400, 'Mobile OTP is only for member login')
+    const member = await findMemberByMobile(req.body.mobile)
+    return res.json({ success: true, ...(await issueWhatsappOtp(member)) })
+  }
+
   const email = normalizeEmail(req.body.email)
   const purpose = ['login', 'merchant-join', 'merchant-login', 'merchant-reset'].includes(req.body.purpose)
     ? req.body.purpose
@@ -177,7 +194,9 @@ export async function saveMerchantSignupDraft(req, res) {
 
 // Creates a fresh 6-digit code for this email + account and emails it. Returns { message, otp? } —
 // without an email provider, development gets the code back so the flow can be tested.
-export async function issueOtp(email, account, { intro = 'Your verification code is:' } = {}) {
+// whatsappTo: a 10-digit mobile to also send the same code to on WhatsApp. Then it's enough for either one to
+// get through; only when both fail is it an error.
+export async function issueOtp(email, account, { intro = 'Your verification code is:', whatsappTo } = {}) {
   const code = crypto.randomInt(100000, 1000000).toString()
   // 15 by default: the merchant form needs the code for its bank check and payment before the final submit
   const expiryMinutes = Number(process.env.OTP_EXPIRY_MINUTES) || 15
@@ -185,22 +204,57 @@ export async function issueOtp(email, account, { intro = 'Your verification code
   await Otp.deleteMany({ email, account })
   await Otp.create({ email, account, code, expiresAt: new Date(Date.now() + expiryMinutes * 60 * 1000) })
 
-  try {
-    await sendMail({
+  const [mailResult, whatsappResult] = await Promise.allSettled([
+    sendMail({
       to: email,
       subject: `${code} is your ALEOS verification code`,
       text: `${intro} ${code}. It expires in ${expiryMinutes} minutes. If you didn't request this, you can ignore this email.`,
       html: otpEmailHtml(code, expiryMinutes, intro),
-    })
-  } catch (err) {
-    console.error(`OTP email to ${email} failed: ${err.message}`)
+    }),
+    whatsappTo ? sendWhatsappOtp(whatsappTo, code) : Promise.reject(new Error('no mobile')),
+  ])
+  const emailed = mailResult.status === 'fulfilled'
+  const whatsapped = Boolean(whatsappTo) && whatsappResult.status === 'fulfilled'
+  if (!emailed) console.error(`OTP email to ${email} failed: ${mailResult.reason?.message}`)
+  if (whatsappTo && !whatsapped) console.error(`WhatsApp OTP to ${whatsappTo} failed: ${whatsappResult.reason?.message}`)
+
+  if (!emailed && !whatsapped) {
     await Otp.deleteMany({ email, account })
-    throw new ApiError(502, 'Could not send the OTP email right now. Please try again in a minute.')
+    throw new ApiError(502, 'Could not send the OTP right now. Please try again in a minute.')
+  }
+
+  const where = [emailed && email, whatsapped && `WhatsApp +91 ******${whatsappTo.slice(-4)}`].filter(Boolean)
+  return {
+    message: `OTP sent to ${where.join(' and ')}`,
+    ...(!isEmailConfigured && process.env.NODE_ENV === 'development' && { otp: code }),
+  }
+}
+
+// Member login code on WhatsApp (Fast2SMS). Stored under the member's email like an emailed code, so the same
+// login check works for both — and asking for one replaces the other.
+async function issueWhatsappOtp(member) {
+  const code = crypto.randomInt(100000, 1000000).toString()
+  const expiryMinutes = Number(process.env.OTP_EXPIRY_MINUTES) || 15
+
+  await Otp.deleteMany({ email: member.email, account: 'member' })
+  await Otp.create({
+    email: member.email,
+    account: 'member',
+    code,
+    expiresAt: new Date(Date.now() + expiryMinutes * 60 * 1000),
+  })
+
+  try {
+    await sendWhatsappOtp(member.mobile, code)
+  } catch (err) {
+    console.error(`WhatsApp OTP to ${member.mobile} failed: ${err.message}`)
+    await Otp.deleteMany({ email: member.email, account: 'member' })
+    throw new ApiError(502, 'Could not send the OTP on WhatsApp right now. Please try again or log in with email.')
   }
 
   return {
-    message: `OTP sent to ${email}`,
-    ...(!isEmailConfigured && process.env.NODE_ENV === 'development' && { otp: code }),
+    message: `OTP sent on WhatsApp to +91 ******${member.mobile.slice(-4)}`,
+    ...(!isWhatsappConfigured && process.env.NODE_ENV === 'development' && { otp: code }),
   }
 }
 
@@ -294,13 +348,18 @@ export async function setMerchantPassword(req, res) {
   res.json({ success: true, message: 'Password saved', merchant })
 }
 
-// POST /auth/member/login  { email, otp }
+// POST /auth/member/login  { email, otp } or { mobile, otp } (code sent on WhatsApp)
 export async function loginMember(req, res) {
-  const email = normalizeEmail(req.body.email)
-  const member = await Member.findOne({ email })
-  if (!member) throw new ApiError(404, 'No member found with this email. Please join first.')
+  let member
+  if (req.body.mobile !== undefined && !req.body.email) {
+    // Logging in with mobile: the WhatsApp code was saved under this member's email
+    member = await findMemberByMobile(req.body.mobile)
+  } else {
+    member = await Member.findOne({ email: normalizeEmail(req.body.email) })
+    if (!member) throw new ApiError(404, 'No member found with this email. Please join first.')
+  }
 
-  await consumeOtp(email, req.body.otp)
+  await consumeOtp(member.email, req.body.otp)
   res.json({ success: true, token: signToken(member._id, 'member'), member })
 }
 
