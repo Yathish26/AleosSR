@@ -25,6 +25,9 @@ const SELLER = {
   email: 'aleosofficials@gmail.com',
 }
 
+// Service Accounting Code for the promotional credits line on the invoice
+const SAC_CODE = '996211'
+
 // The "From" details, also used by the invoice email
 export const invoiceSeller = () => seller()
 
@@ -114,22 +117,24 @@ export function buildInvoicePdf(payment, { billTo } = {}) {
 
     // Items table
     y = Math.max(fromBottom, doc.y) + 20
-    // Description, Points (70 wide), Rate (80 wide), Amount (92 wide, 8 padding at the right edge)
-    const cols = [left, right - 260, right - 180, right - 100]
+    // Description, SAC (70 wide), Points (70 wide), Rate (80 wide), Amount (92 wide, 8 padding at the right edge)
+    const cols = [left, right - 330, right - 260, right - 180, right - 100]
     doc.rect(left, y, width, 24).fill('#f1f5f9')
     doc.fillColor('#334155').font('Helvetica-Bold').fontSize(10)
     doc.text('Description', cols[0] + 8, y + 8)
-    doc.text('Points', cols[1], y + 8, { width: 70, align: 'right' })
-    doc.text('Rate', cols[2], y + 8, { width: 80, align: 'right' })
-    doc.text('Amount', cols[3], y + 8, { width: 92, align: 'right' })
+    doc.text('SAC', cols[1], y + 8, { width: 70, align: 'center' })
+    doc.text('Points', cols[2], y + 8, { width: 70, align: 'right' })
+    doc.text('Rate', cols[3], y + 8, { width: 80, align: 'right' })
+    doc.text('Amount', cols[4], y + 8, { width: 92, align: 'right' })
     y += 32
 
     const description = 'ALEOS promotional credits'
     doc.fillColor('#0f172a').font('Helvetica').fontSize(10)
     doc.text(description, cols[0] + 8, y, { width: cols[1] - cols[0] - 16 })
-    doc.text(payment.points.toLocaleString('en-IN'), cols[1], y, { width: 70, align: 'right' })
-    doc.text(money(payment.rechargeAmount / (payment.points || 1)), cols[2], y, { width: 80, align: 'right' })
-    doc.text(money(payment.rechargeAmount), cols[3], y, { width: 92, align: 'right' })
+    doc.text(SAC_CODE, cols[1], y, { width: 70, align: 'center' })
+    doc.text(payment.points.toLocaleString('en-IN'), cols[2], y, { width: 70, align: 'right' })
+    doc.text(money(payment.rechargeAmount / (payment.points || 1)), cols[3], y, { width: 80, align: 'right' })
+    doc.text(money(payment.rechargeAmount), cols[4], y, { width: 92, align: 'right' })
     y = doc.y + 14
     doc.moveTo(left, y).lineTo(right, y).strokeColor('#e2e8f0').stroke()
 
