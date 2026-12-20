@@ -54,6 +54,7 @@ import {
   redeemPoints,
   registerMerchant,
   updateMerchantStatus,
+  updateMyBank,
   updateMyMerchant,
   updateMySocials,
   verifyRecharge,
@@ -106,13 +107,14 @@ router.get('/legal/:key', getLegalPage) // key: member-terms | merchant-terms | 
 router.get('/merchants/categories', getCategories) // also { signupRechargeOptions } set by the admin
 router.post('/merchants/signup-payment', paySignupFee) // { email, otp, rechargeAmount?, mobile? } -> { checkout } (Razorpay) or { payment } (DUMMY / already paid)
 router.post('/merchants/signup-payment/verify', verifySignupPayment) // { email, razorpay_order_id, razorpay_payment_id, razorpay_signature } -> { payment }
-router.post('/merchants/register', registerMerchant) // { businessName, ..., accountHolderName, ifsc, accountNumber, password, signupPaymentId, otp }
+router.post('/merchants/register', registerMerchant) // { businessName, ..., panNumber?, password, signupPaymentId, otp } — no bank details (added later from the dashboard)
 
 // ---------- Merchant (logged-in merchant) ----------
 router.get('/merchants/me', merchantOnly, getMyMerchant)
 router.patch('/merchants/me', merchantOnly, updateMyMerchant) // { discountPercent }
 router.patch('/merchants/me/password', merchantOnly, setMerchantPassword) // { currentPassword?, newPassword }
 router.patch('/merchants/me/socials', merchantOnly, updateMySocials) // { facebookUrl, instagramUrl } — optional, '' removes
+router.patch('/merchants/me/bank', merchantOnly, updateMyBank) // { bankName, accountHolderName, ifsc, accountNumber } — where reimbursement claims are paid
 router.get('/merchants/me/transactions', merchantOnly, getMyMerchantTransactions)
 router.post('/merchants/me/transactions', merchantOnly, issuePoints) // { mobile, purchaseAmount, email? } — new number: 202 { emailRequired } first, then again with email (no OTP)
 router.get('/merchants/me/wallet/payments', merchantOnly, getMyWalletPayments)

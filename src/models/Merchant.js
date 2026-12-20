@@ -133,17 +133,17 @@ const merchantSchema = new mongoose.Schema(
     },
     // Optional FSSAI food licence number — only asked of FSSAI_CATEGORIES (restaurants, grocery)
     fssaiNumber: { type: String, trim: true, match: [/^\d{14}$/, 'FSSAI number must be 14 digits'] },
-    // Bank account the merchant's settlements go to
-    bankName: { type: String, required: true, trim: true },
-    accountHolderName: { type: String, required: true, trim: true },
+    // Bank account the merchant's settlements go to. Not asked at sign-up: the merchant adds it from the dashboard
+    // when they first claim marketing reimbursement (PATCH /merchants/me/bank).
+    bankName: { type: String, trim: true },
+    accountHolderName: { type: String, trim: true },
     ifsc: {
       type: String,
-      required: true,
       trim: true,
       uppercase: true,
       match: [/^[A-Z]{4}0[A-Z0-9]{6}$/, 'Please enter a valid 11-character IFSC code'],
     },
-    accountNumber: { type: String, required: true, trim: true, match: [/^\d{9,18}$/, 'Account number must be 9 to 18 digits'] },
+    accountNumber: { type: String, trim: true, match: [/^\d{9,18}$/, 'Account number must be 9 to 18 digits'] },
     // From the old ₹1 bank check at sign-up (since removed) — only set on merchants who joined back then
     bankVerified: { type: Boolean, default: false },
     bankRegisteredName: { type: String, trim: true },

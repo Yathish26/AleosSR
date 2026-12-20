@@ -60,9 +60,9 @@ function otpEmailHtml(code, expiryMinutes, intro) {
 </div>`
 }
 
-// How far a sign-up got, as the sign-up page shows it: each of the 6 steps reached counts; paid = 90% (only
+// How far a sign-up got, as the sign-up page shows it: each of the 5 steps reached counts; paid = 90% (only
 // Submit left). Keep in step with progressPercent in the website's JoinMerchant page.
-const SIGNUP_STEPS = 6
+const SIGNUP_STEPS = 5
 function signupProgressPercent(step = 0, paid = false) {
   return paid ? 90 : Math.round((Math.min(Math.max(step || 0, 0), SIGNUP_STEPS - 1) / SIGNUP_STEPS) * 100)
 }

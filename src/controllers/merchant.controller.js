@@ -615,7 +615,7 @@ export async function withdrawPoints(req, res) {
   if (!merchant) throw new ApiError(404, 'Merchant not found')
   if (merchant.status !== 'approved') throw new ApiError(403, 'Your merchant account is not approved')
   if (!merchant.accountNumber || !merchant.ifsc) {
-    throw new ApiError(400, 'No bank account on file. Please contact support to add your bank details.')
+    throw new ApiError(400, 'Please add your bank account details before claiming.', 'BANK_REQUIRED')
   }
 
   const points = Number(req.body.points)
@@ -723,19 +723,16 @@ export async function getMyWalletPayments(req, res) {
 
 // POST /merchants/register
 //   { businessName, ownerName, category, email, mobile, address, city, state, pincode, googleBusinessLink?,
-//     tradeLicense?, fssaiNumber?, aadhaarNumber?, panNumber?, bankName, accountHolderName, ifsc, accountNumber,
-//     password, signupPaymentId, otp }
+//     tradeLicense?, fssaiNumber?, aadhaarNumber?, panNumber?, password, signupPaymentId, otp }
+// No bank details here: the merchant adds them from the dashboard when claiming reimbursement (PATCH /merchants/me/bank).
 export async function registerMerchant(req, res) {
-  const { businessName, ownerName, category, mobile, address, city, tradeLicense, bankName, accountHolderName } =
-    req.body
+  const { businessName, ownerName, category, mobile, address, city, tradeLicense } = req.body
   // Required for new sign-ups (the invoice and GST need them); the model keeps them optional for older merchants
   const state = String(req.body.state || '').trim()
   const pincode = String(req.body.pincode || '').trim()
   if (!state) throw new ApiError(400, 'Please choose your state')
   if (!/^[1-9]\d{5}$/.test(pincode)) throw new ApiError(400, 'Please enter a valid 6-digit pincode')
   const email = String(req.body.email || '').trim().toLowerCase()
-  const ifsc = String(req.body.ifsc || '').trim().toUpperCase()
-  const accountNumber = String(req.body.accountNumber || '').trim()
   // Empty string means "not provided" — store nothing rather than fail URL validation
   const googleBusinessLink = req.body.googleBusinessLink || undefined
   // Optional, and only kept for food businesses; empty = not provided
@@ -776,10 +773,6 @@ export async function registerMerchant(req, res) {
     // Optional; empty = not provided. Spaces in Aadhaar ("1234 5678 9012") are ignored.
     aadhaarNumber: String(req.body.aadhaarNumber || '').replace(/\s+/g, '') || undefined,
     panNumber: String(req.body.panNumber || '').trim().toUpperCase() || undefined,
-    bankName,
-    accountHolderName,
-    ifsc,
-    accountNumber,
     walletBalance: payment.points,
     signupPayment: payment._id,
   })
@@ -917,6 +910,28 @@ export async function updateMySocials(req, res) {
   const merchant = await Merchant.findByIdAndUpdate(
     req.user.id,
     { ...(Object.keys($set).length && { $set }), ...(Object.keys($unset).length && { $unset }) },
+    { returnDocument: 'after', runValidators: true },
+  )
+  if (!merchant) throw new ApiError(404, 'Merchant not found')
+  res.json({ success: true, merchant })
+}
+
+// PATCH /merchants/me/bank  { bankName, accountHolderName, ifsc, accountNumber } — the account marketing
+// reimbursement claims are paid to. Not asked at sign-up: added (or changed) here before the first claim.
+// Each claim keeps a copy of the account it was made with, so changing it later doesn't move a pending payout.
+export async function updateMyBank(req, res) {
+  const bankName = String(req.body.bankName || '').trim()
+  const accountHolderName = String(req.body.accountHolderName || '').trim()
+  const ifsc = String(req.body.ifsc || '').trim().toUpperCase()
+  const accountNumber = String(req.body.accountNumber || '').replace(/\s+/g, '')
+  if (!bankName) throw new ApiError(400, 'Please select your bank')
+  if (!accountHolderName) throw new ApiError(400, 'Please enter the account holder name')
+  if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) throw new ApiError(400, 'Please enter a valid 11-character IFSC code')
+  if (!/^\d{9,18}$/.test(accountNumber)) throw new ApiError(400, 'Account number must be 9 to 18 digits')
+
+  const merchant = await Merchant.findByIdAndUpdate(
+    req.user.id,
+    { $set: { bankName, accountHolderName, ifsc, accountNumber } },
     { returnDocument: 'after', runValidators: true },
   )
   if (!merchant) throw new ApiError(404, 'Merchant not found')

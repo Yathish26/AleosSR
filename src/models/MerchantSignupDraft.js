@@ -22,10 +22,6 @@ export const DRAFT_FIELDS = [
   'fssaiNumber',
   'aadhaarNumber',
   'panNumber',
-  'bankName',
-  'accountHolderName',
-  'ifsc',
-  'accountNumber',
 ]
 
 const merchantSignupDraftSchema = new mongoose.Schema(
