@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import Member from '../models/Member.js'
+import Member, { memberOtpKey } from '../models/Member.js'
 import Merchant, { MASTER_MERCHANT_ID } from '../models/Merchant.js'
 import MerchantSignupDraft, { DRAFT_FIELDS } from '../models/MerchantSignupDraft.js'
 import Otp from '../models/Otp.js'
@@ -230,15 +230,17 @@ export async function issueOtp(email, account, { intro = 'Your verification code
   }
 }
 
-// Member login code on WhatsApp (Fast2SMS). Stored under the member's email like an emailed code, so the same
-// login check works for both — and asking for one replaces the other.
+// Member login code on WhatsApp (Fast2SMS). Stored under the member's email like an emailed code (or under
+// their mobile number when they have no email), so the same login check works for both — and asking for one
+// replaces the other.
 async function issueWhatsappOtp(member) {
   const code = crypto.randomInt(100000, 1000000).toString()
   const expiryMinutes = Number(process.env.OTP_EXPIRY_MINUTES) || 15
+  const key = memberOtpKey(member)
 
-  await Otp.deleteMany({ email: member.email, account: 'member' })
+  await Otp.deleteMany({ email: key, account: 'member' })
   await Otp.create({
-    email: member.email,
+    email: key,
     account: 'member',
     code,
     expiresAt: new Date(Date.now() + expiryMinutes * 60 * 1000),
@@ -248,8 +250,13 @@ async function issueWhatsappOtp(member) {
     await sendWhatsappOtp(member.mobile, code)
   } catch (err) {
     console.error(`WhatsApp OTP to ${member.mobile} failed: ${err.message}`)
-    await Otp.deleteMany({ email: member.email, account: 'member' })
-    throw new ApiError(502, 'Could not send the OTP on WhatsApp right now. Please try again or log in with email.')
+    await Otp.deleteMany({ email: key, account: 'member' })
+    throw new ApiError(
+      502,
+      member.email
+        ? 'Could not send the OTP on WhatsApp right now. Please try again or log in with email.'
+        : 'Could not send the OTP on WhatsApp right now. Please try again in a minute.',
+    )
   }
 
   return {
@@ -280,7 +287,10 @@ export async function joinMember(req, res) {
     (await Merchant.exists({ merchantId: referralCode, status: 'approved' }))
   if (!validCode) throw new ApiError(400, 'Invalid referral code')
   if (await Member.exists({ email })) throw new ApiError(409, 'This email is already registered. Please log in.')
-  if (await Member.exists({ mobile })) throw new ApiError(409, 'This mobile number is already registered')
+  if (await Member.exists({ mobile })) {
+    // Often a shop already made their account while giving them points
+    throw new ApiError(409, 'This mobile number already has an ALEOS account. Please log in with your mobile number.')
+  }
 
   await consumeOtp(email, req.body.otp)
 
@@ -348,19 +358,48 @@ export async function setMerchantPassword(req, res) {
   res.json({ success: true, message: 'Password saved', merchant })
 }
 
+// The member a login form names: { mobile } or { email }
+async function findMemberForLogin(body) {
+  if (body.mobile !== undefined && !body.email) return findMemberByMobile(body.mobile)
+  const member = await Member.findOne({ email: normalizeEmail(body.email) })
+  if (!member) throw new ApiError(404, 'No member found with this email. Please join first.')
+  return member
+}
+
 // POST /auth/member/login  { email, otp } or { mobile, otp } (code sent on WhatsApp)
 export async function loginMember(req, res) {
-  let member
-  if (req.body.mobile !== undefined && !req.body.email) {
-    // Logging in with mobile: the WhatsApp code was saved under this member's email
-    member = await findMemberByMobile(req.body.mobile)
-  } else {
-    member = await Member.findOne({ email: normalizeEmail(req.body.email) })
-    if (!member) throw new ApiError(404, 'No member found with this email. Please join first.')
-  }
-
-  await consumeOtp(member.email, req.body.otp)
+  const member = await findMemberForLogin(req.body)
+  // The code was saved under the member's email, or their mobile number if they have no email
+  await consumeOtp(memberOtpKey(member), req.body.otp)
   res.json({ success: true, token: signToken(member._id, 'member'), member })
+}
+
+// POST /auth/member/login-password  { email, password } — for members who have set a password
+export async function loginMemberWithPassword(req, res) {
+  const email = normalizeEmail(req.body.email)
+  const member = await Member.findOne({ email }).select('+passwordHash +failedLogins +loginLockedUntil')
+  if (!member) throw new ApiError(404, 'No member found with this email. Please join first.')
+  if (!member.hasPassword) {
+    throw new ApiError(400, 'No password is set for this account yet. Log in with an OTP, then set one in your profile.')
+  }
+  await member.verifyPassword(req.body.password)
+  res.json({ success: true, token: signToken(member._id, 'member'), member: member.toJSON() })
+}
+
+// POST /auth/member/reset-password  { email, otp, newPassword } or { mobile, otp, newPassword }
+// "Forgot password": the login code (from /auth/otp/send purpose 'login') proves who they are, then the new
+// password replaces the old one. Doesn't log in.
+export async function resetMemberPassword(req, res) {
+  const found = await findMemberForLogin(req.body)
+  if (!found.email) throw new ApiError(400, 'Add an email to your account first — the password is for email login')
+  // Check the new password before using up the code, so a weak one doesn't cost a new OTP
+  checkPasswordRules(req.body.newPassword)
+  await consumeOtp(memberOtpKey(found), req.body.otp)
+
+  const member = await Member.findById(found._id).select('+passwordHash +failedLogins +loginLockedUntil')
+  await member.setPassword(req.body.newPassword)
+  await member.save({ validateModifiedOnly: true })
+  res.json({ success: true, message: 'Password reset. You can now log in with your email and new password.' })
 }
 
 // POST /auth/merchant/login  { email, otp }

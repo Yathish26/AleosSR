@@ -948,11 +948,11 @@ export async function getMyMerchantTransactions(req, res) {
 
 // POST /merchants/me/transactions  { mobile, purchaseAmount, email? } — points are worked out on the server
 // (bill × the merchant's discount %) and taken from the merchant's wallet points.
-// The customer is found by mobile number. A number no member has yet answers 202 { emailRequired } — the
-// merchant sends it again with the customer's email, which creates the member (email + mobile, no code needed:
-// the merchant is adding them in person) and adds the points.
+// The customer is found by mobile number. A number no member has yet gets an account made on the spot from the
+// number alone (or with the email, if one is sent) — no code needed: the merchant is adding them in person — and
+// the points go straight in. The customer logs in later with a WhatsApp OTP.
 // { email, purchaseAmount } without a mobile still works the old way, by email.
-// Either way the customer gets a "points added" email.
+// The customer gets a "points added" WhatsApp message (with a mobile) and email (with an email).
 export async function issuePoints(req, res) {
   const merchant = await Merchant.findById(req.user.id)
   if (!merchant) throw new ApiError(404, 'Merchant not found')
@@ -985,15 +985,9 @@ export async function issuePoints(req, res) {
   let member = byMobile ? await Member.findOne({ mobile }) : await Member.findOne({ email: rawEmail })
   let isNewMember = false
   if (!member) {
-    if (!rawEmail) {
-      // New number — the merchant needs to add the customer's email too (the account and its login use it)
-      return res.status(202).json({
-        success: true,
-        emailRequired: true,
-        message: 'New customer — enter their email to create their ALEOS account',
-      })
-    }
-    const sameEmail = byMobile && (await Member.findOne({ email: rawEmail }))
+    // New customer: their account is made right here — from the mobile number alone if no email was given.
+    // They log in with a WhatsApp OTP and can add an email and password later from their profile.
+    const sameEmail = byMobile && rawEmail && (await Member.findOne({ email: rawEmail }))
     if (sameEmail) {
       // Already a member by email: link this number to them, unless they registered a different one
       if (sameEmail.mobile && sameEmail.mobile !== mobile) {
@@ -1008,7 +1002,7 @@ export async function issuePoints(req, res) {
       try {
         // The merchant brought this member in, so it counts as the merchant's referral
         member = await Member.create({
-          email: rawEmail,
+          ...(rawEmail && { email: rawEmail }),
           ...(byMobile && { mobile }),
           createdByMerchant: merchant._id,
           referredBy: merchant.merchantId,
@@ -1067,24 +1061,26 @@ export async function issuePoints(req, res) {
   )
   await creditReferrerAndMaster({ transaction, referrer, master, split, member, merchant })
 
-  // Tell the customer. A failed email is logged but doesn't undo the points.
-  const emailArgs = {
-    merchant,
-    points: split.member,
-    amount,
-    totalPoints: credited.totalPoints,
-    isNewMember,
-    validUntil: isPointsExpiryEnabled() ? transaction.expiresAt : null,
-  }
-  try {
-    await sendMail({
-      to: email,
-      subject: `You earned ${split.member} ALEOS points at ${merchant.businessName}`,
-      text: pointsEmailText(emailArgs),
-      html: pointsEmailHtml(emailArgs),
-    })
-  } catch (err) {
-    console.error(`Points email to ${email} failed: ${err.message}`)
+  // Tell the customer by email, when they have one. A failed email is logged but doesn't undo the points.
+  if (email) {
+    const emailArgs = {
+      merchant,
+      points: split.member,
+      amount,
+      totalPoints: credited.totalPoints,
+      isNewMember,
+      validUntil: isPointsExpiryEnabled() ? transaction.expiresAt : null,
+    }
+    try {
+      await sendMail({
+        to: email,
+        subject: `You earned ${split.member} ALEOS points at ${merchant.businessName}`,
+        text: pointsEmailText(emailArgs),
+        html: pointsEmailHtml(emailArgs),
+      })
+    } catch (err) {
+      console.error(`Points email to ${email} failed: ${err.message}`)
+    }
   }
   // And on WhatsApp (points_credited template) when we have their number — also only logged if it fails
   if (credited.mobile) {

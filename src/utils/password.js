@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs'
 import ApiError from './ApiError.js'
 
-// Passwords for merchant logins (members log in with email OTP only). Only a bcrypt hash is stored, never the password itself.
+// Optional passwords for merchant and member logins. Only a bcrypt hash is stored, never the password itself.
 // Email OTP login keeps working alongside, so accounts made before passwords existed (and anyone who forgot
 // theirs) can still get in.
 

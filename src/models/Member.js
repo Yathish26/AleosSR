@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import mongoose from 'mongoose'
+import { passwordPlugin } from '../utils/password.js'
 
 // e.g. "ALE7K3QX" — what members share to invite others
 function generateReferralCode() {
@@ -8,12 +9,12 @@ function generateReferralCode() {
 
 const memberSchema = new mongoose.Schema(
   {
-    // Empty for a member a merchant added by email; they fill it in after logging in
+    // Empty for a member a merchant added; they fill it in after logging in
     name: { type: String, trim: true, default: '' },
+    // Not set for a member a merchant added by mobile number — they can add one later from their profile.
+    // Unique when set (index below skips members without one).
     email: {
       type: String,
-      required: true,
-      unique: true,
       trim: true,
       lowercase: true,
       match: [/^\S+@\S+\.\S+$/, 'Please enter a valid email'],
@@ -35,20 +36,37 @@ const memberSchema = new mongoose.Schema(
   { timestamps: true },
 )
 
+// Every member needs at least one way to log in: an email or a mobile number
+memberSchema.pre('validate', function requireEmailOrMobile() {
+  if (!this.email) this.email = undefined // '' would clash in the unique index
+  if (!this.email && !this.mobile) this.invalidate('mobile', 'A mobile number or an email is required')
+})
+
+// Optional login password (hashed), for logging in with email + password alongside the OTP logins
+memberSchema.plugin(passwordPlugin)
+
 memberSchema.index({ referredBy: 1 })
-// Mobile numbers stay unique, but any number of members may have none
+// Emails and mobile numbers stay unique, but any number of members may have none
+memberSchema.index({ email: 1 }, { unique: true, partialFilterExpression: { email: { $type: 'string' } } })
 memberSchema.index({ mobile: 1 }, { unique: true, partialFilterExpression: { mobile: { $type: 'string' } } })
 
 const Member = mongoose.model('Member', memberSchema)
 export default Member
 
-// Older databases have a plain unique index on mobile, which allows only ONE member without a mobile.
-// Swap it for the one above. Safe to run on every start: it does nothing once the index is updated.
+// Key the member's login codes are stored under: their email, or their mobile number when they have no email
+export function memberOtpKey(member) {
+  return member.email || `mobile:${member.mobile}`
+}
+
+// Older databases have plain unique indexes on email and mobile, which allow only ONE member without one.
+// Swap them for the ones above. Safe to run on every start: it does nothing once the indexes are updated.
 export async function ensureMemberIndexes() {
   const indexes = await Member.collection.indexes().catch(() => []) // collection may not exist yet
-  if (indexes.some((i) => i.name === 'mobile_1' && !i.partialFilterExpression)) {
-    await Member.collection.dropIndex('mobile_1')
-    console.log('Members: replaced the mobile index so members without a mobile number are allowed')
+  for (const [field, label] of [['email', 'an email'], ['mobile', 'a mobile number']]) {
+    if (indexes.some((i) => i.name === `${field}_1` && !i.partialFilterExpression)) {
+      await Member.collection.dropIndex(`${field}_1`)
+      console.log(`Members: replaced the ${field} index so members without ${label} are allowed`)
+    }
   }
   await Member.createIndexes()
 }

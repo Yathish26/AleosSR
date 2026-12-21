@@ -3,6 +3,7 @@ import PointsExpiry from '../models/PointsExpiry.js'
 import Redemption from '../models/Redemption.js'
 import Transaction from '../models/Transaction.js'
 import ApiError from '../utils/ApiError.js'
+import { consumeOtp, issueOtp } from './auth.controller.js'
 import { expirePoints, isPointsExpiryEnabled, nextPointsExpiry, POINTS_VALID_DAYS } from '../utils/pointsExpiry.js'
 
 // The logged-in member, with any points past their 60 days already taken off
@@ -26,7 +27,8 @@ export async function getMe(req, res) {
 
 // PATCH /members/me  { name?, mobile?, address?, pincode? }
 // The name can only be set once — for members a merchant added by email, who start without one.
-// Mobile, address and pincode can be changed any time. Email is the login and stays fixed.
+// Mobile, address and pincode can be changed any time. Email is a login and stays fixed once set (a member
+// without one adds it with PATCH /members/me/email).
 export async function updateMe(req, res) {
   const member = await getCurrentMember(req)
   if (req.body.name !== undefined) {
@@ -56,6 +58,66 @@ export async function updateMe(req, res) {
   }
   await member.save()
   res.json({ success: true, member })
+}
+
+function normalizeNewEmail(value) {
+  const email = String(value || '').trim().toLowerCase()
+  if (!/^\S+@\S+\.\S+$/.test(email)) throw new ApiError(400, 'Please enter a valid email')
+  return email
+}
+
+// The email this member wants to add, once it's checked that no one else has it
+async function checkEmailToAdd(member, value) {
+  if (member.email) throw new ApiError(400, 'Your account already has an email')
+  const email = normalizeNewEmail(value)
+  if (await Member.exists({ email })) throw new ApiError(409, 'This email is already registered to another account')
+  return email
+}
+
+// POST /members/me/email/otp  { email } — emails a code to the address a member without an email wants to add
+export async function sendEmailOtp(req, res) {
+  const member = await getCurrentMember(req)
+  const email = await checkEmailToAdd(member, req.body.email)
+  res.json({
+    success: true,
+    ...(await issueOtp(email, 'member-email', { intro: 'Your code to add this email to your ALEOS account is:' })),
+  })
+}
+
+// PATCH /members/me/email  { email, otp } — adds the email (proved by the code) so they can also log in with it
+export async function setMyEmail(req, res) {
+  const member = await getCurrentMember(req)
+  const email = await checkEmailToAdd(member, req.body.email)
+  await consumeOtp(email, req.body.otp, 'member-email')
+  member.email = email
+  try {
+    await member.save()
+  } catch (err) {
+    if (err.code === 11000) throw new ApiError(409, 'This email is already registered to another account')
+    throw err
+  }
+  res.json({ success: true, message: 'Email added. You can now log in with it too.', member })
+}
+
+// PATCH /members/me/password  { currentPassword?, newPassword }
+// For logging in with email + password. Needs an email on the account; changing an existing password needs the
+// current one (forgot it? /auth/member/reset-password with a login OTP).
+export async function setMyPassword(req, res) {
+  const member = await Member.findById(req.user.id).select('+passwordHash +failedLogins +loginLockedUntil')
+  if (!member) throw new ApiError(404, 'Member not found')
+  if (!member.email) throw new ApiError(400, 'Add your email first — the password is for logging in with email')
+  if (member.hasPassword) {
+    if (!req.body.currentPassword) throw new ApiError(400, 'Please enter your current password')
+    try {
+      await member.verifyPassword(req.body.currentPassword)
+    } catch (err) {
+      if (err.statusCode === 401) throw new ApiError(400, 'Current password is incorrect')
+      throw err
+    }
+  }
+  await member.setPassword(req.body.newPassword)
+  await member.save({ validateModifiedOnly: true })
+  res.json({ success: true, message: 'Password saved', member: member.toJSON() })
 }
 
 // GET /members/me/transactions

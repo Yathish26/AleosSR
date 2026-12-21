@@ -19,8 +19,10 @@ import {
   adminLogin,
   joinMember,
   loginMember,
+  loginMemberWithPassword,
   loginMerchant,
   loginMerchantWithPassword,
+  resetMemberPassword,
   resetMerchantPassword,
   saveMerchantSignupDraft,
   sendOtp,
@@ -32,6 +34,9 @@ import {
   getMyPassbook as getMyMemberPassbook,
   getMyReferrals,
   getMyTransactions,
+  sendEmailOtp,
+  setMyEmail,
+  setMyPassword,
   updateMe,
 } from '../controllers/member.controller.js'
 import {
@@ -95,6 +100,8 @@ router.post('/auth/otp/verify', verifyOtp) //        { email, otp, purpose: 'mer
 router.put('/merchants/signup-draft', saveMerchantSignupDraft) // { email, otp, category?, step?, rechargeAmount?, form } — saves sign-up progress
 router.post('/auth/member/join', joinMember) //      { name, email, mobile, address, pincode, referralCode (member code or Merchant ID), otp }
 router.post('/auth/member/login', loginMember) //    { email, otp } or { mobile, otp } — mobile code comes on WhatsApp ({ mobile, purpose: 'login' } to /auth/otp/send)
+router.post('/auth/member/login-password', loginMemberWithPassword) // { email, password } — members who set a password
+router.post('/auth/member/reset-password', resetMemberPassword) // { email | mobile, otp, newPassword } — code from /auth/otp/send purpose 'login'
 router.post('/auth/merchant/login', loginMerchant) // { email, otp } — approved merchants only
 router.post('/auth/merchant/login-password', loginMerchantWithPassword) // { email, password } — approved merchants only
 router.post('/auth/merchant/reset-password', resetMerchantPassword) // { email, otp, newPassword } — code from /auth/otp/send purpose 'merchant-reset'
@@ -116,7 +123,7 @@ router.patch('/merchants/me/password', merchantOnly, setMerchantPassword) // { c
 router.patch('/merchants/me/socials', merchantOnly, updateMySocials) // { facebookUrl, instagramUrl } — optional, '' removes
 router.patch('/merchants/me/bank', merchantOnly, updateMyBank) // { bankName, accountHolderName, ifsc, accountNumber } — where reimbursement claims are paid
 router.get('/merchants/me/transactions', merchantOnly, getMyMerchantTransactions)
-router.post('/merchants/me/transactions', merchantOnly, issuePoints) // { mobile, purchaseAmount, email? } — new number: 202 { emailRequired } first, then again with email (no OTP)
+router.post('/merchants/me/transactions', merchantOnly, issuePoints) // { mobile, purchaseAmount, email? } — new number: account made from the mobile alone (email optional), points added
 router.get('/merchants/me/wallet/payments', merchantOnly, getMyWalletPayments)
 router.post('/merchants/me/wallet/recharge', merchantOnly, rechargeWallet) // { rechargeAmount } — min ₹1,000 -> { checkout } (Razorpay) or { payment } (DUMMY)
 router.post('/merchants/me/wallet/recharge/verify', merchantOnly, verifyRecharge) // { razorpay_order_id, razorpay_payment_id, razorpay_signature }
@@ -131,6 +138,9 @@ router.post('/merchants/me/wallet/withdraw', /* { points } — creates a pending
 // ---------- Member (logged-in member) ----------
 router.get('/members/me', memberOnly, getMe)
 router.patch('/members/me', memberOnly, updateMe) //    { name?, mobile?, address?, pincode? } — name only while the member has none yet
+router.post('/members/me/email/otp', memberOnly, sendEmailOtp) // { email } — code to the email a member without one wants to add
+router.patch('/members/me/email', memberOnly, setMyEmail) // { email, otp } — adds it (then email OTP / password login work too)
+router.patch('/members/me/password', memberOnly, setMyPassword) // { currentPassword?, newPassword } — needs an email on the account
 router.get('/members/me/transactions', memberOnly, getMyTransactions)
 router.get('/members/me/passbook', memberOnly, getMyMemberPassbook) // ?page=1&limit=20 — points earned and used, with balance
 router.get('/members/me/referrals', memberOnly, getMyReferrals)
