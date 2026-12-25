@@ -100,7 +100,7 @@ router.post('/auth/otp/verify', verifyOtp) //        { email, otp, purpose: 'mer
 router.put('/merchants/signup-draft', saveMerchantSignupDraft) // { email, otp, category?, step?, rechargeAmount?, form } — saves sign-up progress
 router.post('/auth/member/join', joinMember) //      { name, email?, mobile, address, pincode, referralCode (member code or Merchant ID), otp? (with email), mobileOtp } — mobileOtp comes on WhatsApp ({ mobile, purpose: 'join' } to /auth/otp/send)
 router.post('/auth/member/login', loginMember) //    { email, otp } or { mobile, otp } — mobile code comes on WhatsApp ({ mobile, purpose: 'login' } to /auth/otp/send)
-router.post('/auth/member/login-password', loginMemberWithPassword) // { email, password } — members who set a password
+router.post('/auth/member/login-password', loginMemberWithPassword) // { email | mobile, password } — members who set a password
 router.post('/auth/member/reset-password', resetMemberPassword) // { email | mobile, otp, newPassword } — code from /auth/otp/send purpose 'login'
 router.post('/auth/merchant/login', loginMerchant) // { email, otp } — approved merchants only
 router.post('/auth/merchant/login-password', loginMerchantWithPassword) // { email, password } — approved merchants only
@@ -140,7 +140,7 @@ router.get('/members/me', memberOnly, getMe)
 router.patch('/members/me', memberOnly, updateMe) //    { name?, mobile?, address?, pincode? } — name only while the member has none yet
 router.post('/members/me/email/otp', memberOnly, sendEmailOtp) // { email } — code to the email a member without one wants to add
 router.patch('/members/me/email', memberOnly, setMyEmail) // { email, otp } — adds it (then email OTP / password login work too)
-router.patch('/members/me/password', memberOnly, setMyPassword) // { currentPassword?, newPassword } — needs an email on the account
+router.patch('/members/me/password', memberOnly, setMyPassword) // { currentPassword?, newPassword } — for mobile or email + password login
 router.get('/members/me/transactions', memberOnly, getMyTransactions)
 router.get('/members/me/passbook', memberOnly, getMyMemberPassbook) // ?page=1&limit=20 — points earned and used, with balance
 router.get('/members/me/referrals', memberOnly, getMyReferrals)

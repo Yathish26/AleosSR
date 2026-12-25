@@ -411,24 +411,23 @@ export async function loginMember(req, res) {
   res.json({ success: true, token: signToken(member._id, 'member'), member })
 }
 
-// POST /auth/member/login-password  { email, password } — for members who have set a password
+// POST /auth/member/login-password  { email, password } or { mobile, password } — for members who have set a password.
+// Without one the error carries code 'NO_PASSWORD' so the page can offer the OTP login instead.
 export async function loginMemberWithPassword(req, res) {
-  const email = normalizeEmail(req.body.email)
-  const member = await Member.findOne({ email }).select('+passwordHash +failedLogins +loginLockedUntil')
-  if (!member) throw new ApiError(404, 'No member found with this email. Please join first.')
-  if (!member.hasPassword) {
-    throw new ApiError(400, 'No password is set for this account yet. Log in with an OTP, then set one in your profile.')
+  const found = await findMemberForLogin(req.body)
+  if (!found.hasPassword) {
+    throw new ApiError(400, 'No password is set for this account yet. Use an OTP to log in or to set one.', 'NO_PASSWORD')
   }
-  await member.verifyPassword(req.body.password)
+  const member = await Member.findById(found._id).select('+passwordHash +failedLogins +loginLockedUntil')
+  await member.verifyPassword(req.body.password, req.body.email ? 'email' : 'mobile number')
   res.json({ success: true, token: signToken(member._id, 'member'), member: member.toJSON() })
 }
 
 // POST /auth/member/reset-password  { email, otp, newPassword } or { mobile, otp, newPassword }
-// "Forgot password": the login code (from /auth/otp/send purpose 'login') proves who they are, then the new
+// "Forgot password", or setting the first one from the login page: the login code (from /auth/otp/send purpose 'login') proves who they are, then the new
 // password replaces the old one. Doesn't log in.
 export async function resetMemberPassword(req, res) {
   const found = await findMemberForLogin(req.body)
-  if (!found.email) throw new ApiError(400, 'Add an email to your account first — the password is for email login')
   // Check the new password before using up the code, so a weak one doesn't cost a new OTP
   checkPasswordRules(req.body.newPassword)
   await consumeOtp(memberOtpKey(found), req.body.otp)
@@ -436,7 +435,7 @@ export async function resetMemberPassword(req, res) {
   const member = await Member.findById(found._id).select('+passwordHash +failedLogins +loginLockedUntil')
   await member.setPassword(req.body.newPassword)
   await member.save({ validateModifiedOnly: true })
-  res.json({ success: true, message: 'Password reset. You can now log in with your email and new password.' })
+  res.json({ success: true, message: 'Password saved. You can now log in with it.' })
 }
 
 // POST /auth/merchant/login  { email, otp }

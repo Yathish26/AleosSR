@@ -42,7 +42,7 @@ memberSchema.pre('validate', function requireEmailOrMobile() {
   if (!this.email && !this.mobile) this.invalidate('mobile', 'A mobile number or an email is required')
 })
 
-// Optional login password (hashed), for logging in with email + password alongside the OTP logins
+// Optional login password (hashed), for logging in with mobile or email + password alongside the OTP logins
 memberSchema.plugin(passwordPlugin)
 
 memberSchema.index({ referredBy: 1 })

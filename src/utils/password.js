@@ -51,12 +51,13 @@ export function passwordPlugin(schema) {
 
   // The document must be loaded with .select('+passwordHash +failedLogins +loginLockedUntil').
   // Throws 423 while locked, 401 on a wrong password (and counts it); on success clears the count.
-  schema.methods.verifyPassword = async function verifyPassword(password) {
+  // loginName: what they logged in with, for the error message.
+  schema.methods.verifyPassword = async function verifyPassword(password, loginName = 'email') {
     if (this.loginLockedUntil && this.loginLockedUntil > new Date()) {
       const minutes = Math.ceil((this.loginLockedUntil - Date.now()) / 60000)
       throw new ApiError(
         423,
-        `Too many wrong passwords. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}, or log in with an email OTP.`,
+        `Too many wrong passwords. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}, or log in with an OTP.`,
       )
     }
     const ok = typeof password === 'string' && password && (await bcrypt.compare(password, this.passwordHash || ''))
@@ -70,7 +71,7 @@ export function passwordPlugin(schema) {
           ? { failedLogins: 0, loginLockedUntil: new Date(Date.now() + LOCK_MINUTES * 60 * 1000) }
           : { failedLogins },
       )
-      throw new ApiError(401, 'Incorrect email or password')
+      throw new ApiError(401, `Incorrect ${loginName} or password`)
     }
     if (this.failedLogins || this.loginLockedUntil) {
       await Model.updateOne({ _id: this._id }, { failedLogins: 0, $unset: { loginLockedUntil: 1 } })

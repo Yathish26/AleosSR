@@ -100,12 +100,10 @@ export async function setMyEmail(req, res) {
 }
 
 // PATCH /members/me/password  { currentPassword?, newPassword }
-// For logging in with email + password. Needs an email on the account; changing an existing password needs the
-// current one (forgot it? /auth/member/reset-password with a login OTP).
+// For logging in with mobile or email + password. Changing an existing password needs the current one (forgot it? /auth/member/reset-password with a login OTP).
 export async function setMyPassword(req, res) {
   const member = await Member.findById(req.user.id).select('+passwordHash +failedLogins +loginLockedUntil')
   if (!member) throw new ApiError(404, 'Member not found')
-  if (!member.email) throw new ApiError(400, 'Add your email first — the password is for logging in with email')
   if (member.hasPassword) {
     if (!req.body.currentPassword) throw new ApiError(400, 'Please enter your current password')
     try {
