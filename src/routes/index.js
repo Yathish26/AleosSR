@@ -98,7 +98,7 @@ router.post('/webhooks/razorpay', razorpayWebhook) // payment.authorized / payme
 router.post('/auth/otp/send', sendOtp) //            { email, purpose: 'join' | 'login' | 'merchant-join' | 'merchant-login' | 'merchant-reset' } -> emails a 6-digit OTP
 router.post('/auth/otp/verify', verifyOtp) //        { email, otp, purpose: 'merchant-join' } — checks the code (not used up) at the start of merchant sign-up -> { draft, payment } to resume
 router.put('/merchants/signup-draft', saveMerchantSignupDraft) // { email, otp, category?, step?, rechargeAmount?, form } — saves sign-up progress
-router.post('/auth/member/join', joinMember) //      { name, email, mobile, address, pincode, referralCode (member code or Merchant ID), otp }
+router.post('/auth/member/join', joinMember) //      { name, email, mobile, address, pincode, referralCode (member code or Merchant ID), otp, mobileOtp } — mobileOtp comes on WhatsApp ({ mobile, purpose: 'join' } to /auth/otp/send)
 router.post('/auth/member/login', loginMember) //    { email, otp } or { mobile, otp } — mobile code comes on WhatsApp ({ mobile, purpose: 'login' } to /auth/otp/send)
 router.post('/auth/member/login-password', loginMemberWithPassword) // { email, password } — members who set a password
 router.post('/auth/member/reset-password', resetMemberPassword) // { email | mobile, otp, newPassword } — code from /auth/otp/send purpose 'login'

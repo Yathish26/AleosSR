@@ -103,10 +103,24 @@ async function findMemberByMobile(rawMobile) {
   return member
 }
 
+// Joining as a member: the mobile number is proved with a WhatsApp code, kept under its own key and account so
+// it can't be mixed up with a login code
+const joinMobileOtpKey = (mobile) => `mobile:${mobile}`
+
 // POST /auth/otp/send  { email, purpose: 'join' | 'login' | 'merchant-join' | 'merchant-login' }
 //                  or  { mobile, purpose: 'login' } — member login code sent on WhatsApp instead of email
+//                  or  { mobile, purpose: 'join' } — WhatsApp code proving the mobile number when joining
 export async function sendOtp(req, res) {
   if (req.body.mobile !== undefined && !req.body.email) {
+    if (req.body.purpose === 'join') {
+      const mobile = String(req.body.mobile || '').trim()
+      if (!MOBILE_RE.test(mobile)) throw new ApiError(400, 'Please enter a valid 10-digit mobile number')
+      if (await Member.exists({ mobile })) {
+        throw new ApiError(409, 'This mobile number already has an ALEOS account. Please log in with your mobile number.')
+      }
+      const sent = await issueWhatsappCode(joinMobileOtpKey(mobile), 'member-mobile', mobile)
+      return res.json({ success: true, ...sent })
+    }
     if (req.body.purpose !== 'login') throw new ApiError(400, 'Mobile OTP is only for member login')
     const member = await findMemberByMobile(req.body.mobile)
     return res.json({ success: true, ...(await issueWhatsappOtp(member)) })
@@ -233,39 +247,47 @@ export async function issueOtp(email, account, { intro = 'Your verification code
 // Member login code on WhatsApp (Fast2SMS). Stored under the member's email like an emailed code (or under
 // their mobile number when they have no email), so the same login check works for both — and asking for one
 // replaces the other.
-async function issueWhatsappOtp(member) {
+function issueWhatsappOtp(member) {
+  return issueWhatsappCode(
+    memberOtpKey(member),
+    'member',
+    member.mobile,
+    member.email
+      ? 'Could not send the OTP on WhatsApp right now. Please try again or log in with email.'
+      : 'Could not send the OTP on WhatsApp right now. Please try again in a minute.',
+  )
+}
+
+// A fresh 6-digit code stored under key + account, sent to this mobile on WhatsApp. Returns { message, otp? } —
+// without a Fast2SMS key, development gets the code back so the flow can be tested.
+async function issueWhatsappCode(
+  key,
+  account,
+  mobile,
+  failMessage = 'Could not send the OTP on WhatsApp right now. Please try again in a minute.',
+) {
   const code = crypto.randomInt(100000, 1000000).toString()
   const expiryMinutes = Number(process.env.OTP_EXPIRY_MINUTES) || 15
-  const key = memberOtpKey(member)
 
-  await Otp.deleteMany({ email: key, account: 'member' })
-  await Otp.create({
-    email: key,
-    account: 'member',
-    code,
-    expiresAt: new Date(Date.now() + expiryMinutes * 60 * 1000),
-  })
+  await Otp.deleteMany({ email: key, account })
+  await Otp.create({ email: key, account, code, expiresAt: new Date(Date.now() + expiryMinutes * 60 * 1000) })
 
   try {
-    await sendWhatsappOtp(member.mobile, code)
+    await sendWhatsappOtp(mobile, code)
   } catch (err) {
-    console.error(`WhatsApp OTP to ${member.mobile} failed: ${err.message}`)
-    await Otp.deleteMany({ email: key, account: 'member' })
-    throw new ApiError(
-      502,
-      member.email
-        ? 'Could not send the OTP on WhatsApp right now. Please try again or log in with email.'
-        : 'Could not send the OTP on WhatsApp right now. Please try again in a minute.',
-    )
+    console.error(`WhatsApp OTP to ${mobile} failed: ${err.message}`)
+    await Otp.deleteMany({ email: key, account })
+    throw new ApiError(502, failMessage)
   }
 
   return {
-    message: `OTP sent on WhatsApp to +91 ******${member.mobile.slice(-4)}`,
+    message: `OTP sent on WhatsApp to +91 ******${mobile.slice(-4)}`,
     ...(!isWhatsappConfigured && process.env.NODE_ENV === 'development' && { otp: code }),
   }
 }
 
-// POST /auth/member/join  { name, email, mobile, address, pincode, referralCode, otp }
+// POST /auth/member/join  { name, email, mobile, address, pincode, referralCode, otp, mobileOtp }
+// otp = the code emailed to them; mobileOtp = the code sent on WhatsApp ({ mobile, purpose: 'join' } to /auth/otp/send)
 export async function joinMember(req, res) {
   const email = normalizeEmail(req.body.email)
   const name = String(req.body.name || '').trim()
@@ -292,7 +314,18 @@ export async function joinMember(req, res) {
     throw new ApiError(409, 'This mobile number already has an ALEOS account. Please log in with your mobile number.')
   }
 
+  // The WhatsApp code is checked first without using it up, so a wrong one doesn't cost them the email code too.
+  // Its errors carry code 'MOBILE_OTP' so the page can tell which code was wrong.
+  const mobileKey = joinMobileOtpKey(mobile)
+  try {
+    await consumeOtp(mobileKey, req.body.mobileOtp, 'member-mobile', { keep: true })
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err
+    const reason = err.message === 'Invalid OTP' ? 'is incorrect' : err.message === 'OTP is required' ? 'is required' : 'has expired — please send a new one'
+    throw new ApiError(err.statusCode, `The WhatsApp OTP for your mobile number ${reason}.`, 'MOBILE_OTP')
+  }
   await consumeOtp(email, req.body.otp)
+  await Otp.deleteMany({ email: mobileKey, account: 'member-mobile' })
 
   const member = await Member.create({ name, email, mobile, address, pincode, referredBy: referralCode })
   res.status(201).json({ success: true, token: signToken(member._id, 'member'), member })
