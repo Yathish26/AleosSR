@@ -286,10 +286,12 @@ async function issueWhatsappCode(
   }
 }
 
-// POST /auth/member/join  { name, email, mobile, address, pincode, referralCode, otp, mobileOtp }
-// otp = the code emailed to them; mobileOtp = the code sent on WhatsApp ({ mobile, purpose: 'join' } to /auth/otp/send)
+// POST /auth/member/join  { name, email?, mobile, address, pincode, referralCode, otp?, mobileOtp }
+// mobileOtp = the code sent on WhatsApp ({ mobile, purpose: 'join' } to /auth/otp/send) — always needed.
+// The email is optional; when given, otp = the code emailed to it. Without one they log in with a WhatsApp OTP
+// and can add an email later from their profile.
 export async function joinMember(req, res) {
-  const email = normalizeEmail(req.body.email)
+  const email = String(req.body.email || '').trim() ? normalizeEmail(req.body.email) : undefined
   const name = String(req.body.name || '').trim()
   const mobile = String(req.body.mobile || '').trim()
   const address = String(req.body.address || '').trim()
@@ -308,7 +310,9 @@ export async function joinMember(req, res) {
     (await Member.exists({ referralCode })) ||
     (await Merchant.exists({ merchantId: referralCode, status: 'approved' }))
   if (!validCode) throw new ApiError(400, 'Invalid referral code')
-  if (await Member.exists({ email })) throw new ApiError(409, 'This email is already registered. Please log in.')
+  if (email && (await Member.exists({ email }))) {
+    throw new ApiError(409, 'This email is already registered. Please log in.')
+  }
   if (await Member.exists({ mobile })) {
     // Often a shop already made their account while giving them points
     throw new ApiError(409, 'This mobile number already has an ALEOS account. Please log in with your mobile number.')
@@ -324,7 +328,7 @@ export async function joinMember(req, res) {
     const reason = err.message === 'Invalid OTP' ? 'is incorrect' : err.message === 'OTP is required' ? 'is required' : 'has expired — please send a new one'
     throw new ApiError(err.statusCode, `The WhatsApp OTP for your mobile number ${reason}.`, 'MOBILE_OTP')
   }
-  await consumeOtp(email, req.body.otp)
+  if (email) await consumeOtp(email, req.body.otp)
   await Otp.deleteMany({ email: mobileKey, account: 'member-mobile' })
 
   const member = await Member.create({ name, email, mobile, address, pincode, referredBy: referralCode })
